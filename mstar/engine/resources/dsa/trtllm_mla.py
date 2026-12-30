@@ -50,17 +50,38 @@ RANK, ROPE, PAGE = 512, 64, 32
 # Upstream: flashinfer-ai/flashinfer#6484, fixed on FlashInfer main by #10669 (not yet in v0.7.6.post1..v0.7.8.post1).
 # Drop MIN_ENTRIES / too_small once a FlashInfer release ships #10669 and the guard-page test passes without it.
 MIN_ENTRIES = {torch.bfloat16: 128, FP8_DTYPE: 256}
-_PROBE_PAGES = 8 * max(MIN_ENTRIES.values()) // PAGE
+# rows exercised during preflight kernel loading (1 through 768)
+_PROBE_ROWS = (1, *(n * 2 ** power for power in range(9) for n in (2, 3)))
 # rows of one launch, as ``sparse_mla.MAX_ROWS``
 MAX_ROWS = 8192
 # What a launch takes of its workspace, which it doesn't check. For the log-sum-exp, 256 float2 a row and head and a
-# guard after them (FlashInfer's launcher). For the partials of a row split over CTAs, at most a CTA an SM of 64 query
-# rows by 512 channels, twice 2 bytes each: 20 MiB at 160 SMs.
-_LSE_BYTES, _GUARD_BYTES, _PARTIAL_BYTES = 256 * 8, 1 << 20, 32 << 20
-# Floor held by eager LSE plans (`TrtllmEagerPlans(..., lse=True)`): beside the 33 MiB of partials and guard, the
-# remaining 95 MiB holds 6,080 rows at 8 heads (3,040 at 16, 760 at 64). `Workspace` starts with what FlashInfer's own
-# kernels take (~22 MiB), and non-LSE plans hold only one row's LSE scratch (34 MiB).
+# guard after them (FlashInfer's launcher). For split-KV partials, match TensorRT-LLM's bound from
+# ``FmhaDecodeWrapper``: ``sm_count * 256 * (2 * 4 + 2 * RANK)`` (40.3 MiB at 160 SMs), floored at 48 MiB (up to
+# 190 SMs; ``_partial_bytes`` scales above that by the device SM count).
+_LSE_BYTES, _GUARD_BYTES, _PARTIAL_BYTES = 256 * 8, 1 << 20, 48 << 20
+# Floor held by eager LSE plans (`TrtllmEagerPlans(..., lse=True)`): beside the 49 MiB of partials and guard, the
+# remaining 79 MiB holds 5,056 rows at 8 heads (2,528 at 16, 632 at 64). `Workspace` starts with what FlashInfer's own
+# kernels take (~22 MiB), and non-LSE plans hold only one row's LSE scratch (50 MiB).
 _EAGER_BYTES = 128 << 20
+
+
+def _partial_bytes(device: torch.device) -> int:
+    """Split-KV partial scratch on ``device``: TensorRT-LLM's ``sm_count * 256 * (8 + 2 * RANK)`` bound, floored at
+    ``_PARTIAL_BYTES`` (48 MiB)."""
+    if device.type != "cuda":
+        return _PARTIAL_BYTES
+    from flashinfer.utils import get_device_sm_count
+
+    return max(_PARTIAL_BYTES, get_device_sm_count(device) * 256 * (2 * 4 + 2 * RANK))
+
+
+def _probe_pages(pool: PagedKVConfig, width: int, dtype: torch.dtype) -> int:
+    """Bounded probe cache size (in 32-entry pages) whose effective capacity ``min(probe_entries, width)`` matches
+    ``min(pool_entries, width)`` for FlashInfer's query-tile and split-KV kernel selection while respecting
+    ``MIN_ENTRIES[dtype]``."""
+    pool_entries = pool.max_num_pages * pool.tokens_per_page
+    probe_entries = max(MIN_ENTRIES[dtype], min(pool_entries, width))
+    return -(-probe_entries // PAGE)
 
 
 def refusal(device: torch.device, heads: int, rank: int, rope: int, page_size: int) -> str | None:
@@ -79,23 +100,29 @@ def refusal(device: torch.device, heads: int, rank: int, rope: int, page_size: i
 
 
 @functools.cache
-def _load_error(device: torch.device, heads: int, width: int, dtype: torch.dtype) -> str | None:
-    """Launch every kernel a plan of ``width`` slots a row over a cache of ``dtype`` may take, or say why one doesn't
-    run. FlashInfer picks one by the row count, and gets it from the ``flashinfer-cubin`` wheel or downloads it at its
-    first launch, which can't wait for a request, or for a capture. A launch that breaks the GPU is no such reason,
-    since FlashInfer's own kernel wouldn't run there either: it raises a `GpuFaultError`."""
+def _load_error(device: torch.device, heads: int, width: int, dtype: torch.dtype, probe_pages: int,
+                lse: bool = False) -> str | None:
+    """Launch every kernel a plan of ``width`` slots a row over a cache of ``dtype`` and effective capacity
+    ``probe_pages * PAGE`` may take (with or without LSE), or say why one doesn't run. FlashInfer picks kernels by the
+    row count and ``min(max_seq_len, sparse_mla_top_k)``, and gets them from ``flashinfer-cubin`` or downloads them at
+    first launch, which can't wait for a request or a capture. A transient OOM or GPU fault re-raises without
+    caching."""
     error, queued = None, False
     try:
         counters = _counters(1024, heads, device)
         queued = True
-        workspace = torch.empty(_PARTIAL_BYTES, dtype=torch.uint8, device=device)
-        latent = torch.zeros(_PROBE_PAGES, PAGE, RANK + ROPE, dtype=dtype, device=device)
-        for rows in (1, *(n * 2 ** power for power in range(9) for n in (2, 3))):
+        ws_bytes = _GUARD_BYTES + _partial_bytes(device) + _LSE_BYTES * heads * (max(_PROBE_ROWS) if lse else 1)
+        workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=device)
+        latent = torch.zeros(probe_pages, PAGE, RANK + ROPE, dtype=dtype, device=device)
+        for rows in _PROBE_ROWS:
             query = torch.zeros(rows, heads, RANK + ROPE, dtype=dtype, device=device)
             slots, lens = (torch.full(shape, value, dtype=torch.int32, device=device)
                            for shape, value in (((rows, width), 0), ((rows,), 1)))
             out = torch.empty(rows, heads, RANK, dtype=torch.bfloat16, device=device)
-            _launch(query, latent, slots, lens, workspace, counters, 1.0, out)
+            lse_buf = torch.empty(rows, heads, dtype=torch.float32, device=device) if lse else None
+            _launch(query, latent, slots, lens, workspace, counters, 1.0, out, lse=lse_buf)
+    except torch.OutOfMemoryError:
+        raise
     except torch.AcceleratorError as exc:
         raise GpuFaultError(f"{device} failed as TRT-LLM's sparse MLA was loaded: {exc}") from exc
     except Exception as exc:  # noqa: BLE001 - no compiler, no network for the kernels, or a FlashInfer without them
@@ -108,6 +135,8 @@ def _load_error(device: torch.device, heads: int, width: int, dtype: torch.dtype
 
 def too_small(pool: PagedKVConfig, dtype: torch.dtype) -> str | None:
     """Why the kernels can't run over ``pool``'s cache in ``dtype``, however few entries its rows attend, or None."""
+    if dtype not in MIN_ENTRIES:
+        return f"it attends {torch.bfloat16} or {FP8_DTYPE} latents, not {dtype}"
     held, least = pool.max_num_pages * pool.tokens_per_page, MIN_ENTRIES[dtype]
     if held >= least:
         return None
@@ -116,19 +145,24 @@ def too_small(pool: PagedKVConfig, dtype: torch.dtype) -> str | None:
 
 
 def usable(pool: PagedKVConfig, device: torch.device, width: int, owner: str, group: JointGroups | None = None,
-           dtype: torch.dtype = torch.bfloat16) -> bool:
+           dtype: torch.dtype = torch.bfloat16, lse: bool = False) -> bool:
     """Whether ``owner``'s plans of ``width`` slots a row over ``pool``'s cache, in ``dtype``, run here and on every
-    other rank of ``group``, with every kernel they may take loaded. The ranks all call this at the same point, before
-    one builds what only one of the two kernels needs. Where the GPUs should run them and one can't, or the pool is too
-    small for them, it says so, and FlashInfer's kernel serves on all. That one reads no fp8 cache, so there this raises
-    instead, as it does on both where a launch broke a GPU."""
+    other rank of ``group``, with every kernel they may take loaded (including LSE launches when ``lse`` is true).
+    The ranks all call this at the same point, before one builds what only one of the two kernels needs. Safe both
+    standalone and inside ``raises_together(group)``: GPU faults and OOMs cast a failure vote on ``group`` before
+    raising so peers never hang. Where the GPUs should run them and one can't, or the pool is too small for them, it
+    says so, and FlashInfer's kernel serves on all. That one reads no fp8 cache, so there this raises instead."""
     heads = pool.num_qo_heads
     why = node_refusal(
         group, lambda: refusal(device, heads, pool.kv_lora_rank, pool.qk_rope_head_dim, pool.tokens_per_page))
     small = None if why is not None else too_small(pool, dtype)
     # the device with its index
     error = why or node_refusal(
-        group, lambda: small or _load_error(torch.empty(0, device=device).device, heads, width, dtype))
+        group,
+        lambda: small or _load_error(
+            torch.empty(0, device=device).device, heads, width, dtype, _probe_pages(pool, width, dtype), lse=lse,
+        ),
+    )
     if error is not None and dtype == FP8_DTYPE:
         raise ValueError(f"{owner}: only TRT-LLM's sparse MLA attends fp8 latents, and {error}. Leave the latent "
                          "pool's `quant` out")
@@ -146,7 +180,8 @@ def keep_readable(pool: PagedKVConfig, device: torch.device, dtype: torch.dtype,
     """Take ``quant`` off ``pool``, whose pages hold latents, where the node's GPUs have no kernel that attends
     quantized ones: it stores ``dtype`` there, as without the setting. The pool, its attention and the resource of the
     picks share this config and are built in any order, so each asks before it reads ``quant``. All ranks of ``group``
-    build in one order, so they ask together, and take it off together."""
+    build in one order, so they ask together, and take it off together. Safe both standalone and inside
+    ``raises_together(group)``."""
     if pool.quant is None or device.type != "cuda":
         return
     why = node_refusal(group, lambda: refusal(
@@ -191,31 +226,43 @@ class TrtllmPlan:
 
     def __init__(self, lens: torch.Tensor, heads: int, workspace: Workspace, counters: torch.Tensor, sm_scale: float,
                  slots: torch.Tensor | None = None, rows: int = 1, lse: bool = False,
-                 _lse_split_warned: list[bool] | None = None):
+                 _lse_split_warned: list[bool] | None = None, width: int | None = None):
         """``rows``: how many a launch should hold with their log-sum-exps when ``lse`` is true and the workspace can
         still grow."""
-        self._lens, self._workspace, self._counters = lens, workspace, counters
+        self._lens, self._heads, self._width = lens, heads, width
+        self._workspace, self._counters = workspace, counters
         self._sm_scale, self._slots = sm_scale, slots
         self._lse_split_warned = [False] if _lse_split_warned is None else _lse_split_warned
         # the rows whose log-sum-exps fit one launch's workspace beside the partials
-        lse_row, rest = _LSE_BYTES * heads, _GUARD_BYTES + _PARTIAL_BYTES
+        lse_row = _LSE_BYTES * heads
+        rest = _GUARD_BYTES + _partial_bytes(workspace.tensor.device)
         want_rows = max(1, min(rows, MAX_ROWS)) if lse and not workspace.sealed else 1
         workspace.reserve(rest + lse_row * want_rows)
         self._lse_rows = min((workspace.tensor.numel() - rest) // lse_row, MAX_ROWS)
 
+    @torch.compiler.disable
     def attend(self, q_nope, q_pe, latent, slots=None, return_lse: bool = False):
         slots = self._slots if slots is None else slots
+        if q_nope.shape[-1] != RANK or q_pe.shape[-1] != ROPE:
+            raise ValueError(
+                f"TRT-LLM sparse MLA requires q_nope[..., {RANK}] and q_pe[..., {ROPE}], got "
+                f"{tuple(q_nope.shape)} and {tuple(q_pe.shape)}"
+            )
         query = torch.cat([q_nope, q_pe], dim=-1).to(torch.bfloat16)
         rows, heads = query.shape[:2]
+        if heads != self._heads:
+            raise ValueError(f"TRT-LLM sparse MLA plan was built for {self._heads} heads, got {heads}")
         if (
             slots is None
             or slots.ndim != 2
             or slots.shape[0] != rows
+            or (self._width is not None and slots.shape[1] != self._width)
             or slots.dtype != torch.int32
             or not slots.is_contiguous()
         ):
+            want_w = self._width if self._width is not None else "width"
             raise ValueError(
-                f"TRT-LLM sparse MLA requires contiguous int32 slots [{rows}, width], got "
+                f"TRT-LLM sparse MLA requires contiguous int32 slots [{rows}, {want_w}], got "
                 f"{None if slots is None else (tuple(slots.shape), slots.dtype, slots.is_contiguous())}"
             )
         if self._lens.shape != (rows,) or self._lens.dtype != torch.int32:
@@ -275,23 +322,30 @@ class TrtllmGraphPlan(TrtllmPlan):
         device = workspace.tensor.device
         super().__init__(torch.ones(rows, dtype=torch.int32, device=device), heads, workspace,
                          _counters(min(rows, MAX_ROWS), heads, device), sm_scale,
-                         None if slots is None else slots[:rows * width].view(rows, width), rows, lse=lse)
+                         None if slots is None else slots[:rows * width].view(rows, width), rows, lse=lse,
+                         width=width)
         self.rows, self.width, self._stager = rows, width, stager
         self._planned_as = (heads, RANK, ROPE, sm_scale)
 
     def plan(self, lens: Sequence[int], heads: int, kv_lora_rank: int, kpe: int, sm_scale: float,
              packed: np.ndarray | None = None) -> None:
-        """The step's row lengths, and with ``packed`` a window's rows of ``width`` slots, in pinned memory that holds
-        until their copy is done (`PinnedStager.lend`)."""
+        """The step's row lengths, and with ``packed`` a window's rows of ``width`` slots. Both are staged through
+        this plan's ``PinnedStager`` (do not pass a buffer held by ``self._stager.lend``)."""
         assert len(lens) == self.rows and (heads, kv_lora_rank, kpe, sm_scale) == self._planned_as
         self._stager.copy_(self._lens, _checked(lens, self.width))
         if packed is not None:
-            self._slots.copy_(torch.from_numpy(packed).view(self.rows, self.width), non_blocking=True)
+            if self._slots is None:
+                raise ValueError("TrtllmGraphPlan received packed slots without a slots buffer")
+            arr = np.ascontiguousarray(packed, dtype=np.int32).reshape(-1)
+            if arr.size != self.rows * self.width:
+                raise ValueError(f"expected {self.rows * self.width} packed slots, got {arr.size}")
+            self._stager.copy_(self._slots, arr)
 
     def gather(self, lens: torch.Tensor, slots: torch.Tensor | None = None) -> None:
-        """What ``plan`` sets, from tensors on the device: each row's length, from 1 to ``width``, and a window's slots.
-        A resident step's graph records it, so its replays need no plan."""
-        self._lens.copy_(lens)
+        """What ``plan`` sets, from tensors on the device: each row's length, clamped to ``[1, width]`` so a
+        zero-length padding row never produces NaN, and a window's slots. A resident step's graph records it, so its
+        replays need no plan."""
+        self._lens.copy_(lens.clamp(1, self.width))
         if slots is not None:
             self._slots.copy_(slots)
 
@@ -302,25 +356,35 @@ class TrtllmEagerPlans:
     packs = False
 
     def __init__(self, workspace: Workspace, stager: PinnedStager, heads: int = 1, lse: bool = False):
-        self._workspace, self._stager, self._lse = workspace, stager, lse
-        self._counters: torch.Tensor | None = None
+        device = workspace.tensor.device
+        self._workspace, self._stager, self._heads, self._lse = workspace, stager, heads, lse
+        # Allocate counters before Workspace.seal() and serving so an allocation failure cannot happen on one TP rank
+        # mid-step or undersize counters for later head counts.
+        self._counters = _counters(MAX_ROWS, heads, device)
         self._lse_split_warned = [False]
         # Reserve eager scratch before Workspace.seal() freezes sizes after graph capture. Only resources that request
-        # log-sum-exps hold the larger `_EAGER_BYTES` floor; non-LSE callers stay at one row's scratch (34 MiB).
-        floor = _GUARD_BYTES + _PARTIAL_BYTES + _LSE_BYTES * heads
+        # log-sum-exps hold the larger `_EAGER_BYTES` floor; non-LSE callers stay at one row's scratch (50 MiB).
+        floor = _GUARD_BYTES + _partial_bytes(device) + _LSE_BYTES * heads
         workspace.reserve(max(_EAGER_BYTES, floor) if lse else floor)
 
     def plan(self, lens: Sequence[int], width: int, heads: int, kv_lora_rank: int, kpe: int, sm_scale: float,
              packed: np.ndarray | None = None) -> TrtllmPlan:
-        """``packed``: a window's rows of ``width`` slots, as `TrtllmGraphPlan.plan` takes them."""
+        """``packed``: a window's rows of ``width`` slots, staged through this plan's ``PinnedStager``."""
+        if heads != self._heads or (kv_lora_rank, kpe) != (RANK, ROPE):
+            raise ValueError(
+                f"TrtllmEagerPlans was built for heads={self._heads}, rank={RANK}, kpe={ROPE}; "
+                f"got heads={heads}, rank={kv_lora_rank}, kpe={kpe}"
+            )
         workspace = self._workspace
         device = workspace.tensor.device
-        if self._counters is None:
-            self._counters = _counters(MAX_ROWS, heads, device)
         held = torch.empty(len(lens), dtype=torch.int32, device=device)
         self._stager.copy_(held, _checked(lens, width))
         slots = None
         if packed is not None:
-            slots = torch.from_numpy(packed).view(len(lens), width).to(device, non_blocking=True)
+            arr = np.ascontiguousarray(packed, dtype=np.int32).reshape(-1)
+            if arr.size != len(lens) * width:
+                raise ValueError(f"expected {len(lens) * width} packed slots, got {arr.size}")
+            slots = torch.empty((len(lens), width), dtype=torch.int32, device=device)
+            self._stager.copy_(slots, arr)
         return TrtllmPlan(held, heads, workspace, self._counters, sm_scale, slots, rows=len(lens), lse=self._lse,
-                          _lse_split_warned=self._lse_split_warned)
+                          _lse_split_warned=self._lse_split_warned, width=width)

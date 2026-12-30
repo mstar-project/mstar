@@ -12,6 +12,7 @@ small one already in a fused kernel.
 from __future__ import annotations
 
 import logging
+import sys
 from collections import Counter
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
@@ -90,12 +91,15 @@ def take(modules: Iterable[nn.Module], group: CommGroup | None = None) -> int:
     takes them on every rank or on none, since each rank of a tensor-parallel group routes by its own logits. All that
     can fail on one rank alone comes before the vote and is part of it, the kernels' runs too: each GPU they launched
     on is waited for once. A launch that broke a GPU, where F.linear wouldn't run either, raises on every rank."""
-    from mstar.model.components.quant_linear import QuantWeight
+    from mstar.distributed.agreement import GpuFaultError, agreed_all, vote_fault
+
+    quant_mod = sys.modules.get("mstar.model.components.quant_linear")
+    quant_weight = getattr(quant_mod, "QuantWeight", ()) if quant_mod is not None else ()
 
     modules, started = list(modules), {}
     reasons, launched_on = [], {}  # the devices, in order
     for module in modules:
-        weight = None if isinstance(module, QuantWeight) else getattr(module, "weight", None)
+        weight = None if isinstance(module, quant_weight) else getattr(module, "weight", None)
         reason = unavailable(weight) if isinstance(weight, torch.Tensor) else "they take a plain weight"
         if reason is None:
             if weight.shape not in started:
@@ -104,12 +108,13 @@ def take(modules: Iterable[nn.Module], group: CommGroup | None = None) -> int:
             reason = started[weight.shape]
         reasons.append(reason)
     broken = next(filter(None, [device_fault(device) for device in launched_on]), None)
-    fits = [int(reason is None) if broken is None else -1 for reason in reasons]
-    agreed = fits if group is None else group.agree(fits)  # the least of the ranks' votes
-    if min(agreed, default=0) < 0:
-        raise RuntimeError("a launch of FlashInfer's low-row GEMM left a GPU of this node unusable") from broken
+    if broken is not None:
+        exc = GpuFaultError("a launch of FlashInfer's low-row GEMM left a GPU of this node unusable")
+        exc.__cause__ = broken
+        vote_fault(group, exc)
+    agreed = agreed_all(group, [reason is None for reason in reasons])
     for module, fit in zip(modules, agreed, strict=True):
-        module.takes_low_rows = bool(fit)
+        module.takes_low_rows = fit
     for reason, count in Counter(filter(None, reasons)).items():
         logger.info("%d of %d projections keep their GEMM over FlashInfer's low-row one: %s",
                     count, len(modules), reason)
@@ -135,8 +140,10 @@ def _low_row_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         # One row cut from a wider tensor keeps that tensor's stride, and torch calls it contiguous all the same. The
         # kernels take only a stride of the row's own width.
         x = x[0].unsqueeze(0)
-    # Only here do the operands have addresses, and a captured graph keeps the kernel picked for its own. A view into
-    # a larger tensor can start anywhere, and is contiguous all the same.
+    if x.numel() and x.data_ptr() % _ALIGN_BYTES:
+        # A contiguous slice view can start at an unaligned offset. Materialize a fresh allocation so one TP rank
+        # cannot silently diverge to F.linear while peers run mm_bf16.
+        x = x.clone()
     if not x.numel() or x.data_ptr() % _ALIGN_BYTES or weight.data_ptr() % _ALIGN_BYTES:
         return F.linear(x, weight)
     from flashinfer.gemm import mm_bf16

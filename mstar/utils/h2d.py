@@ -90,6 +90,7 @@ class PinnedStager:
         self._streams: list[list] = [[] for _ in range(depth)]
         self._events: list[list[torch.Event]] = [[] for _ in range(depth)]
         self._lock = threading.Lock()
+        self._lending_thread: int | None = None
         self._pinned = torch.accelerator.is_available()
         self._memcpy = _cuda_memcpy_async() if self._pinned else None
         self.copies = 0  # copies issued, for tests and accounting
@@ -115,8 +116,14 @@ class PinnedStager:
         ]
         streams.clear()
 
+    def _check_not_lending(self) -> None:
+        if self._lending_thread == threading.get_ident():
+            raise RuntimeError("PinnedStager cannot be used re-entrantly inside its own lend() block")
+
     def _claim(self, total: int) -> int:
         """Where ``total`` values go in the arena, contiguous; under the lock."""
+        if total < 0:
+            raise ValueError(f"PinnedStager claim size must be non-negative, got {total}")
         if total > self._seg_numel:
             self._grow(total)
         elif self._off + total > self._seg_numel:
@@ -150,6 +157,7 @@ class PinnedStager:
         ``dst`` already holds exactly this: the copy that put it there is
         ahead of anything that reads ``dst`` after this call.
         """
+        self._check_not_lending()
         n = len(values)
         if n > dst.numel():
             raise ValueError(f"{n} values do not fit a destination of {dst.numel()}")
@@ -203,6 +211,7 @@ class PinnedStager:
         """Fill each of ``dsts`` from consecutive ``values``, in order: one
         non-blocking copy per destination, all out of one claim on the arena,
         so a flush of many runs takes the lock and checks the ring once."""
+        self._check_not_lending()
         if not dsts:
             return
         capability = DeviceCapability.of(dsts[0].device)
@@ -251,11 +260,16 @@ class PinnedStager:
         segment isn't rewritten until that stream has passed them. The lock is
         held throughout, so the block can't use this stager.
         """
+        if numel < 0:
+            raise ValueError(f"PinnedStager.lend requires non-negative numel, got {numel}")
+        self._check_not_lending()
         with self._lock:
             at = self._claim(numel)
+            self._lending_thread = threading.get_ident()
             try:
                 yield self._view[at:at + numel]
             finally:
+                self._lending_thread = None
                 stream = self._current_stream(torch.device(device))
                 if stream is not None and stream not in self._streams[self._seg]:
                     self._streams[self._seg].append(stream)

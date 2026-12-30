@@ -14,8 +14,14 @@ swizzled layout. ``model.components.block_scaled`` holds the formats.
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ModuleNotFoundError:
+    _HAS_TRITON = False
 
 from mstar.utils.fp8_block import (
     BLOCKS_PER_TILE,
@@ -31,39 +37,41 @@ from mstar.utils.fp8_block import (
 GROUPS_PER_PROGRAM = 16
 
 
-@triton.jit
-def per_token_group_quant_fp8_kernel(
-    y_ptr,
-    y_q_ptr,
-    y_s_ptr,
-    group_size,
-    num_groups,
-    eps,
-    fp8_min,
-    fp8_max,
-    BLOCK: tl.constexpr,
-    GROUPS: tl.constexpr,
-):
-    """Quantize ``GROUPS`` contiguous ``group_size`` slices to e4m3, one fp32 scale each.
+if _HAS_TRITON:
 
-    Groups tile the rows of a contiguous 2-D tensor: group ``g`` is
-    ``y.view(-1)[g*group_size:(g+1)*group_size]`` and writes scale slot ``g``
-    of the row-major ``(M, K // group_size)`` scales.  Program ``p`` takes
-    groups ``[p*GROUPS, (p+1)*GROUPS)``; the tail past ``num_groups`` is masked.
-    """
-    p = tl.program_id(0).to(tl.int64)
-    groups = p * GROUPS + tl.arange(0, GROUPS)
-    cols = tl.arange(0, BLOCK)
-    g_mask = groups < num_groups
-    mask = g_mask[:, None] & (cols < group_size)[None, :]
-    offs = groups[:, None] * group_size + cols[None, :]
+    @triton.jit
+    def per_token_group_quant_fp8_kernel(
+        y_ptr,
+        y_q_ptr,
+        y_s_ptr,
+        group_size,
+        num_groups,
+        eps,
+        fp8_min,
+        fp8_max,
+        BLOCK: tl.constexpr,
+        GROUPS: tl.constexpr,
+    ):
+        """Quantize ``GROUPS`` contiguous ``group_size`` slices to e4m3, one fp32 scale each.
 
-    y = tl.load(y_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    # amax / e4m3-max with an eps floor so all-zero groups get a finite scale.
-    y_s = tl.maximum(tl.max(tl.abs(y), axis=1), eps) / fp8_max
-    y_q = tl.minimum(tl.maximum(y / y_s[:, None], fp8_min), fp8_max).to(y_q_ptr.dtype.element_ty)
-    tl.store(y_q_ptr + offs, y_q, mask=mask)
-    tl.store(y_s_ptr + groups, y_s, mask=g_mask)
+        Groups tile the rows of a contiguous 2-D tensor: group ``g`` is
+        ``y.view(-1)[g*group_size:(g+1)*group_size]`` and writes scale slot ``g``
+        of the row-major ``(M, K // group_size)`` scales.  Program ``p`` takes
+        groups ``[p*GROUPS, (p+1)*GROUPS)``; the tail past ``num_groups`` is masked.
+        """
+        p = tl.program_id(0).to(tl.int64)
+        groups = p * GROUPS + tl.arange(0, GROUPS)
+        cols = tl.arange(0, BLOCK)
+        g_mask = groups < num_groups
+        mask = g_mask[:, None] & (cols < group_size)[None, :]
+        offs = groups[:, None] * group_size + cols[None, :]
+
+        y = tl.load(y_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        # amax / e4m3-max with an eps floor so all-zero groups get a finite scale.
+        y_s = tl.maximum(tl.max(tl.abs(y), axis=1), eps) / fp8_max
+        y_q = tl.minimum(tl.maximum(y / y_s[:, None], fp8_min), fp8_max).to(y_q_ptr.dtype.element_ty)
+        tl.store(y_q_ptr + offs, y_q, mask=mask)
+        tl.store(y_s_ptr + groups, y_s, mask=g_mask)
 
 
 @torch.compiler.disable
@@ -110,20 +118,22 @@ def per_token_group_quant_fp8(
     return x_q, x_s
 
 
-@triton.jit
-def _to_e4m3_kernel(out_ptr, x_ptr, numel, BOUND: tl.constexpr, BLOCK: tl.constexpr):
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < numel
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    x = tl.clamp(x, -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
-    tl.store(out_ptr + offs, x.to(out_ptr.dtype.element_ty), mask=mask)
+if _HAS_TRITON:
+
+    @triton.jit
+    def _to_e4m3_kernel(out_ptr, x_ptr, numel, BOUND: tl.constexpr, BLOCK: tl.constexpr):
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < numel
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        x = tl.clamp(x, -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
+        tl.store(out_ptr + offs, x.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @torch.compiler.disable
 def to_e4m3(x: torch.Tensor) -> torch.Tensor:
     """``x`` in e4m3, each value past its largest, 448, at 448. torch's cast stores NaN past 464."""
     bound = torch.finfo(FP8_DTYPE).max
-    if not (x.is_cuda and x.is_contiguous() and x.numel()):
+    if not (_HAS_TRITON and x.is_cuda and x.is_contiguous() and x.numel()):
         return x.float().clamp(-bound, bound).to(FP8_DTYPE)
     out = torch.empty_like(x, dtype=FP8_DTYPE)
     block = 2048
@@ -135,64 +145,67 @@ def to_e4m3(x: torch.Tensor) -> torch.Tensor:
 _BLOCK_QUANT_ROWS = 32
 
 
-@triton.jit
-def _scale_tile_offsets(g, col_tile, col_tiles, ROWS: tl.constexpr, BLOCKS: tl.constexpr):
-    """Flat offsets of a ``[ROWS, BLOCKS]`` piece of the swizzled scales, row group ``g``, column tile ``col_tile``."""
-    return (
-        512 * ((g // 4) * col_tiles + col_tile) + tl.arange(0, ROWS)[:, None] * 16 + (g % 4) * BLOCKS
-        + tl.arange(0, BLOCKS)[None, :]
-    )
+if _HAS_TRITON:
 
+    @triton.jit
+    def _scale_tile_offsets(g, col_tile, col_tiles, ROWS: tl.constexpr, BLOCKS: tl.constexpr):
+        """Flat offsets of a ``[ROWS, BLOCKS]`` piece of the swizzled scales, row group ``g``, column tile
+        ``col_tile``."""
+        return (
+            512 * ((g // 4) * col_tiles + col_tile) + tl.arange(0, ROWS)[:, None] * 16 + (g % 4) * BLOCKS
+            + tl.arange(0, BLOCKS)[None, :]
+        )
 
-@triton.jit
-def _mxfp8_quant_kernel(
-    y_ptr, q_ptr, s_ptr, rows, k, col_tiles, ROWS: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr,
-):
-    """One scale tile's ``[ROWS, BLOCKS * BLOCK]`` values: e4m3 data, biased e8m0 scales. One read per value."""
-    g = tl.program_id(0).to(tl.int64)
-    col_tile = tl.program_id(1).to(tl.int64)
-    row = g * ROWS + tl.arange(0, ROWS)
-    live = (row < rows)[:, None]
-    offs = row[:, None] * k + col_tile * (BLOCKS * BLOCK) + tl.arange(0, BLOCKS * BLOCK)[None, :]
-    y = tl.reshape(tl.load(y_ptr + offs, mask=live, other=0.0).to(tl.float32), [ROWS, BLOCKS, BLOCK])
-    # ceil(log2(amax / 448)) from the float's own bits, biased like e8m0; the multiply-back is built the same way
-    bits = (tl.max(tl.abs(y), axis=2) / 448.0).to(tl.int32, bitcast=True)
-    biased = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
-    biased = tl.minimum(tl.maximum(biased, 1), 253)
-    inverse = ((254 - biased) << 23).to(tl.float32, bitcast=True)
-    tl.store(q_ptr + offs, tl.reshape(y * inverse[:, :, None], [ROWS, BLOCKS * BLOCK]).to(tl.float8e4nv), mask=live)
-    tl.store(s_ptr + _scale_tile_offsets(g, col_tile, col_tiles, ROWS, BLOCKS), biased.to(tl.uint8), mask=live)
+    @triton.jit
+    def _mxfp8_quant_kernel(
+        y_ptr, q_ptr, s_ptr, rows, k, col_tiles, ROWS: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        """One scale tile's ``[ROWS, BLOCKS * BLOCK]`` values: e4m3 data, biased e8m0 scales. One read per value."""
+        g = tl.program_id(0).to(tl.int64)
+        col_tile = tl.program_id(1).to(tl.int64)
+        row = g * ROWS + tl.arange(0, ROWS)
+        live = (row < rows)[:, None]
+        offs = row[:, None] * k + col_tile * (BLOCKS * BLOCK) + tl.arange(0, BLOCKS * BLOCK)[None, :]
+        y = tl.reshape(tl.load(y_ptr + offs, mask=live, other=0.0).to(tl.float32), [ROWS, BLOCKS, BLOCK])
+        # ceil(log2(amax / 448)) from the float's own bits, biased like e8m0; the multiply-back is built the same way
+        bits = (tl.max(tl.abs(y), axis=2) / 448.0).to(tl.int32, bitcast=True)
+        biased = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        biased = tl.minimum(tl.maximum(biased, 1), 253)
+        inverse = ((254 - biased) << 23).to(tl.float32, bitcast=True)
+        tl.store(
+            q_ptr + offs, tl.reshape(y * inverse[:, :, None], [ROWS, BLOCKS * BLOCK]).to(tl.float8e4nv), mask=live,
+        )
+        tl.store(s_ptr + _scale_tile_offsets(g, col_tile, col_tiles, ROWS, BLOCKS), biased.to(tl.uint8), mask=live)
 
-
-@triton.jit
-def _nvfp4_quant_kernel(
-    y_ptr, q_ptr, s_ptr, ts_ptr, rows, k, col_tiles, ROWS: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr,
-):
-    """One scale tile's ``[ROWS, BLOCKS * BLOCK]`` values: packed e2m1 data, e4m3 scales in units of the tensor scale
-    at ``ts_ptr``, rounded up. One read per value."""
-    g = tl.program_id(0).to(tl.int64)
-    col_tile = tl.program_id(1).to(tl.int64)
-    row = g * ROWS + tl.arange(0, ROWS)
-    live = (row < rows)[:, None]
-    offs = row[:, None] * k + col_tile * (BLOCKS * BLOCK) + tl.arange(0, BLOCKS * BLOCK)[None, :]
-    y = tl.reshape(tl.load(y_ptr + offs, mask=live, other=0.0).to(tl.float32), [ROWS, BLOCKS, BLOCK])
-    tensor_scale = tl.load(ts_ptr)
-    want = tl.max(tl.abs(y), axis=2) / 6.0 / tensor_scale
-    code = want.to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
-    code = code + (code.to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32) < want).to(tl.int32)
-    code = tl.minimum(tl.maximum(code, 1), 0x7E)
-    scale = code.to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * tensor_scale
-    u = y / scale[:, :, None]
-    a = tl.abs(u)
-    nibble = (
-        (a > 0.25).to(tl.int32) + (a >= 0.75).to(tl.int32) + (a > 1.25).to(tl.int32) + (a >= 1.75).to(tl.int32)
-        + (a > 2.5).to(tl.int32) + (a >= 3.5).to(tl.int32) + (a > 5.0).to(tl.int32) + (u < 0).to(tl.int32) * 8
-    )
-    # e2m1x2 stores the first value of a pair in the low nibble
-    nibble = tl.reshape(nibble, [ROWS, BLOCKS * BLOCK // 2, 2]) << (tl.arange(0, 2) * 4)[None, None, :]
-    q_offs = row[:, None] * (k // 2) + col_tile * (BLOCKS * BLOCK // 2) + tl.arange(0, BLOCKS * BLOCK // 2)[None, :]
-    tl.store(q_ptr + q_offs, tl.sum(nibble, axis=2).to(tl.uint8), mask=live)
-    tl.store(s_ptr + _scale_tile_offsets(g, col_tile, col_tiles, ROWS, BLOCKS), code.to(tl.uint8), mask=live)
+    @triton.jit
+    def _nvfp4_quant_kernel(
+        y_ptr, q_ptr, s_ptr, ts_ptr, rows, k, col_tiles, ROWS: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        """One scale tile's ``[ROWS, BLOCKS * BLOCK]`` values: packed e2m1 data, e4m3 scales in units of the tensor
+        scale at ``ts_ptr``, rounded up. One read per value."""
+        g = tl.program_id(0).to(tl.int64)
+        col_tile = tl.program_id(1).to(tl.int64)
+        row = g * ROWS + tl.arange(0, ROWS)
+        live = (row < rows)[:, None]
+        offs = row[:, None] * k + col_tile * (BLOCKS * BLOCK) + tl.arange(0, BLOCKS * BLOCK)[None, :]
+        y = tl.reshape(tl.load(y_ptr + offs, mask=live, other=0.0).to(tl.float32), [ROWS, BLOCKS, BLOCK])
+        tensor_scale = tl.load(ts_ptr)
+        want = tl.max(tl.abs(y), axis=2) / 6.0 / tensor_scale
+        code = want.to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+        code = code + (code.to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32) < want).to(tl.int32)
+        code = tl.minimum(tl.maximum(code, 1), 0x7E)
+        scale = code.to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32) * tensor_scale
+        u = y / scale[:, :, None]
+        a = tl.abs(u)
+        nibble = (
+            (a > 0.25).to(tl.int32) + (a >= 0.75).to(tl.int32) + (a > 1.25).to(tl.int32) + (a >= 1.75).to(tl.int32)
+            + (a > 2.5).to(tl.int32) + (a >= 3.5).to(tl.int32) + (a > 5.0).to(tl.int32) + (u < 0).to(tl.int32) * 8
+        )
+        # e2m1x2 stores the first value of a pair in the low nibble
+        nibble = tl.reshape(nibble, [ROWS, BLOCKS * BLOCK // 2, 2]) << (tl.arange(0, 2) * 4)[None, None, :]
+        q_offs = row[:, None] * (k // 2) + col_tile * (BLOCKS * BLOCK // 2) + tl.arange(0, BLOCKS * BLOCK // 2)[None, :]
+        tl.store(q_ptr + q_offs, tl.sum(nibble, axis=2).to(tl.uint8), mask=live)
+        tl.store(s_ptr + _scale_tile_offsets(g, col_tile, col_tiles, ROWS, BLOCKS), code.to(tl.uint8), mask=live)
 
 
 def _block_grid(x: torch.Tensor, block: int) -> tuple[tuple[int, int], int, torch.Tensor]:
