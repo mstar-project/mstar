@@ -1623,7 +1623,7 @@ def test_run_moves_the_main_gpu_and_plan_threads_to_their_cpus(monkeypatch, intr
         worker_id="worker_0",
         device=torch.device("cpu"),
         parallel_groups=SimpleNamespace(barrier_all=stub, restore_default_timeout=stub),
-        engine_manager=SimpleNamespace(warmup_all=stub, get_engine=lambda node: None),
+        engine_manager=SimpleNamespace(warmup_all=stub, boot_memory=stub, get_engine=lambda node: None),
         communicator=SimpleNamespace(send=stub, wait_for_work=stub),
         wakeup_event=SimpleNamespace(register_future=stub),
         request_state=SimpleNamespace(get_partition_for_node=lambda node: "p"),

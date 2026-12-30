@@ -1,4 +1,5 @@
 import logging
+from functools import cached_property
 from typing import Any
 
 import torch
@@ -293,6 +294,15 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
             self._video_processor = video
         return self._video_processor
 
+    @cached_property
+    def _video_prompt_processor(self):
+        """Use the installed processor's text replacement rules with the already loaded components."""
+        from transformers import Qwen3VLProcessor
+
+        return Qwen3VLProcessor(
+            image_processor=self.image_processor, tokenizer=self.tokenizer, video_processor=self.video_processor,
+        )
+
     def pixel_normalizer(self) -> BytePatchNormalizer:
         """Per-column mean and std that turn the intake's byte patches into
         the processors' normalized pixels. One for images and videos, whose
@@ -386,9 +396,7 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
             # no user turn) is the client's to fix: a 400, not a 500
             raise ValueError(f"Qwen3.5's chat template refused the chat: {exc}") from exc
         if timestamps:
-            text = expand_video_pads(
-                text, self._PAD_TOKENS[VIDEO], "<|vision_start|>", "<|vision_end|>", timestamps,
-            )
+            text = expand_video_pads(text, self._video_prompt_processor, timestamps)
         return torch.tensor(encode_ids(self.tokenizer, text), dtype=torch.long)
 
     def _merge(self) -> int:

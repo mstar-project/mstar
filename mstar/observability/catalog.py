@@ -26,7 +26,8 @@ class Family:
 #: How often the conductor sends its status message while metrics are on.
 STATUS_INTERVAL_S = 1.0
 
-#: ``waiting``: queued at ``max_concurrent_requests``, not dispatched yet.
+#: ``waiting``: queued at ``max_concurrent_requests``, or until a GPU has room
+#: for its media, and not dispatched yet.
 #: ``running``: dispatched to workers and not finished. ``draining``: finished
 #: (completed, aborted or failed) and waiting for every reader to release its
 #: outputs before the workers free its state; it still counts toward
