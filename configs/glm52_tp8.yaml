@@ -33,8 +33,8 @@ prefill_token_buckets:
 resources:
   kv:
     # pages = requests x pages a request holds + the sink: 64 x 2048 / 128 + 1. 78 latent
-    # planes of 576 bf16 = 90 KB/token, ~11.8 GB/rank. (Under TP the prefix cache is off,
-    # so more pages hold nothing.)
+    # planes of 576 bf16 = 90 KB/token, ~11.8 GB/rank. (The model keys no prompt for the
+    # prefix cache, so more pages hold nothing.)
     max_num_pages: 1025
     page_size: 128
 node_groups:
