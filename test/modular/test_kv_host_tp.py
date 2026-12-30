@@ -352,6 +352,11 @@ def test_pages_a_full_host_has_no_room_for_leave_the_queue_on_every_rank():
     assert sum(len(write.keys) for write in ranks.leader._host_writes._in_flight) == 8
     assert len(ranks.leader._host_writes.queued) == 22, "the copies under way could make room"
     ranks.assert_alike()
+    for kv in ranks.ranks:
+        ranks.copy(kv)
+    ranks.leader.order_host_copies()
+    assert not ranks.leader._host_writes.backlog
+    assert not ranks._sender.owes_moves(), "the followers get a message each step the pages wait"
 
     ranks.copy_all()
 
