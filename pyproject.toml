@@ -83,7 +83,7 @@ qwen3 = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub>=1.5",
     "ninja",
-    "Pillow>=12.3.0",  # Inkling 2 vision uploads
+    "Pillow>=13.0.0",  # Inkling 2 vision uploads
     "safetensors",
     "transformers>=5.17",
 ]
@@ -121,11 +121,11 @@ metrics = [
 # if the server's should stay lean.
 eval = [
     "aiohttp",
-    "av",
+    "av>=19",
     "datasets",
     "huggingface-hub",
     "matplotlib",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "soundfile",
     "transformers",
     "websockets",
@@ -159,9 +159,10 @@ dynamo = [
 # MiniCPM-o 4.5: the voice-prompt tokenizer and speaker encoder load from the
 # checkpoint's ONNX files without onnxruntime, as CosyVoice3's do.
 minicpm_o = [
+    "av>=19",
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "safetensors",
     "soundfile",
     "torchaudio",
@@ -170,11 +171,12 @@ minicpm_o = [
 ]
 
 bagel = [
+    "av>=19",
     "einops",
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "regex",
     "safetensors",
     "torchvision",
@@ -184,10 +186,11 @@ bagel = [
 ]
 
 bagel_xpu = [
+    "av>=19",
     "einops",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "regex",
     "safetensors",
     "torchvision",
@@ -214,7 +217,7 @@ cosmos3 = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "safetensors",
     "torchvision",
     "torchcodec>=0.12",
@@ -222,11 +225,12 @@ cosmos3 = [
 ]
 
 qwen3_omni = [
+    "av>=19",
     "einops",
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "regex",
     "qwen-omni-utils",
     # qwen-omni-utils imports audioread for a video's audio track but does not
@@ -286,6 +290,7 @@ kokoro = [
 # resemble-perth 1.0.1 (the latest) imports pkg_resources, which setuptools 82
 # removed; without it the package hides its watermarker.
 chatterbox = [
+    "av>=19",
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "librosa",
@@ -305,9 +310,10 @@ chatterbox_multilingual = [
 ]
 
 # Fun-CosyVoice3: reference clips decode through Chatterbox's loader (soundfile,
-# torchcodec as the fallback); the speech tokenizer and speaker encoder load from
+# then torchcodec or PyAV); the speech tokenizer and speaker encoder load from
 # the checkpoint's ONNX files without onnxruntime.
 cosyvoice3 = [
+    "av>=19",
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
@@ -347,6 +353,7 @@ pi05 = [
 ]
 
 vjepa2 = [
+    "av>=19",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
     "safetensors",
@@ -413,13 +420,14 @@ flux2_klein = [
     "diffusers>=0.39",
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "safetensors",
     "torchvision",
     "transformers",
 ]
 
 vjepa2_ac = [
+    "av>=19",
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
@@ -429,6 +437,7 @@ vjepa2_ac = [
 
 # ASR models: Whisper-large-v3, Higgs Audio
 asr = [
+    "av>=19",
     "einops",
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
@@ -451,7 +460,7 @@ glm = [
     "mooncake-transfer-engine>=0.3.14",
     "ninja",  # speeds up the first-use JIT build of the vendored MoE align kernel
     # GLM-5.3-Flash decodes uploaded images with it; the floor the other image extras carry
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "safetensors",
     # GLM-5.3-Flash's image and video processors, which the API process runs
     "transformers>=5.17",
@@ -486,7 +495,7 @@ all = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "regex",
     "safetensors",
     "torchvision",

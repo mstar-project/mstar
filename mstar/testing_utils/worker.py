@@ -148,7 +148,7 @@ def make_worker(
     # no node declares a rebuild policy unless the test passes one
     worker._rebuilds = rebuilds if rebuilds is not None else Rebuilds({}, {})
     # no node writes a paged KV cache here, so no request keeps its ids
-    worker._kv_writes = {}
+    worker._kv_writes, worker._kv_pools = {}, {}
     services = WorkerServices(
         worker_id=worker_id, device=device, graph_runtime=graph_runtime, rebuilds=worker._rebuilds,
         **{name: getattr(worker, name) for name in _COLLABORATORS},

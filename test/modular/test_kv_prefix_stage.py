@@ -94,6 +94,7 @@ def _batch(node_name: str = NODE):
         per_request_info={RID: None},
         per_request_info_wrapped={RID: None},
         per_request_input_metadata={},
+        discarded_rids=set(),
     )
 
 

@@ -785,6 +785,7 @@ def test_route_metadata_agrees_with_the_prompt_it_was_built_beside(kwargs):
     wave = torch.randn(8_000)
     processed = model.process_prompt(None, ["audio", "text"], ["text"], {"audio_inputs": [wave]}, **kwargs)
     out = processed.new_input_tensors
+    assert out["audio_inputs"] == [], "the window shares the upload's memory"
     signals = {k: list(v) for k, v in out.items()}
     request = {**kwargs, **processed.metadata}
     plan = model.walk_plan("default", ["audio", "text"], ["text"], signals, request)

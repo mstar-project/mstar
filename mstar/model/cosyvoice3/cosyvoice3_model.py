@@ -734,7 +734,7 @@ class CosyVoice3Model(Model):
             reference_tokens(wav.numel(), self.config) if zero_shot else 0,
         )
         return ProcessPromptOutput(
-            {TEXT_INPUTS: [ids], REF_AUDIO: [wav]},
+            {"audio_inputs": [], TEXT_INPUTS: [ids], REF_AUDIO: [wav]},
             {
                 MIN_SPEECH_TOKENS: min_len,
                 MAX_SPEECH_TOKENS: max(max_len, 1),
