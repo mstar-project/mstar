@@ -1094,12 +1094,12 @@ class Engine:
                                 "startup log says why)")
             elif hosted := planner.host_planned(walk):
                 problems.append(f"its captures {hosted} still plan a resource on the host")
-            if runner is None or runner.max_batch_size_for(walk) is None:
+            cap = None if runner is None else runner.max_batch_size_for(walk)
+            if cap is None:
                 problems.append("a batch past its captures runs eager, on the host's lengths")
-            elif dropped := [key for key in runner.dropped_buckets if key.graph_walk == walk]:
-                # the scheduler still admits up to the sizes configured, and a batch with no capture runs eager
-                problems.append(f"its captures {dropped} failed, so a batch of their size runs eager, on the host's "
-                                "lengths")
+            elif runner.select_batched_bucket(walk, cap) is None:
+                dropped = [key for key in runner.dropped_buckets if key.graph_walk == walk]
+                problems.append(f"its captures {dropped} failed, so a batch of {cap} runs eager, on the host's lengths")
             if self._graph_runtime is not None and self._graph_runtime.schedules_tp_serially(node_name):
                 # a parallel node's next step is planned during this one only by a leader under TP async scheduling
                 # (`Speculator.can_speculate`); at lag 2 each correction would wait a commit for nothing
@@ -3466,9 +3466,8 @@ class Engine:
         """Most requests this node will take in one step, or None for no cap.
 
         Two sources: what the submodule says it can batch, and the largest
-        bucket this walk has a capture config for, captured or not — past it a
-        step runs eager at a size the capture budget never measured, so the
-        scheduler splits instead. Splitting is the scheduler's job, not the
+        batch its captures should take (``max_batch_size_for``) — past it a
+        step runs eager, so the scheduler splits instead. Splitting is the scheduler's job, not the
         engine's: the pieces then pipeline like any other batch instead of
         running back to back.
         """
