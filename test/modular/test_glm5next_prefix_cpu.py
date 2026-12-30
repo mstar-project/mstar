@@ -232,7 +232,7 @@ def test_a_token_the_model_throws_away_is_not_keyed(monkeypatch, kept):
     """Qwen3-Omni runs a prompt in one part per image, and each part samples a token. Only the last part's is the
     reply's, so one more in the chain files the reply's pages where the next turn doesn't look."""
     model = _model(long_context=False)
-    engine, sub = _engine(model, prefix_slots=4)
+    engine, sub = _engine(model, prefix_cache=True)
     declare = sub.declare_step
 
     def declare_step(*args, **kwargs):
