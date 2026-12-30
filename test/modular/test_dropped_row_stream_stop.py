@@ -52,12 +52,14 @@ class _Sub:
     def __init__(self, bad=(), stage="prepare", skip=(), stops=None):
         self.bad, self.stage, self.skip = set(bad), stage, set(skip)
         self.stops = stops or {}
+        self.seen_final: dict[int, bool] = {}
 
     def uniform_row_inputs(self, graph_walk, has_loopback=False):
         return None
 
     def prepare_inputs(self, **kw):
         rid = kw["fwd_info"].info.rid
+        self.seen_final[rid] = kw["is_final_stream_chunk"]
         if self.stage == "prepare" and rid in self.bad:
             raise RuntimeError("bad chunk")
         if rid in self.skip:
@@ -124,18 +126,19 @@ def _engine(sub):
     return eng
 
 
-def _batch(rids, streams=True):
+def _batch(rids, streams=True, final=None):
     info = {
         r: SimpleNamespace(rid=r, update_publish_info=lambda p: None) for r in rids
     }
+    final_rids = set(final) if final is not None else (set(rids) if streams else set())
     return ExecutingBatch(
         node_name=NODE, per_request_info=info,
         step_context=StepContext(
             request_ids=tuple(rids), graph_walk=WALK, slot=0, capture=False,
         ),
-        # every row takes its stream's final chunk this step
-        final_stream_rids=set(rids) if streams else set(),
-        partition_done_rids=set(rids) if streams else set(),
+        # every row takes its stream's final chunk this step unless overridden
+        final_stream_rids=set(final_rids),
+        partition_done_rids=set(final_rids),
     )
 
 
@@ -146,10 +149,16 @@ def _worker(eng, runtime, rids, in_loop=True, through_send=False, loop=LOOP, chu
         return StoredOutputs([], [], [], [0] * (len(rids) * len(signals)))
 
     reported: dict[int, str] = {}
+    reports: list[dict[int, str]] = []
+
+    def _send(entity, msg):
+        reports.append(dict(msg.body.errors))
+        reported.update(msg.body.errors)
+
     w = make_worker(
         device=torch.device("cpu"),
         graph_runtime=runtime,
-        communicator=SimpleNamespace(send=lambda entity, msg: reported.update(msg.body.errors)),
+        communicator=SimpleNamespace(send=_send),
         tensor_manager=SimpleNamespace(
             get_tensor=None,
             cleanup_collectable=lambda *a: None,
@@ -168,6 +177,7 @@ def _worker(eng, runtime, rids, in_loop=True, through_send=False, loop=LOOP, chu
         chunk_loops=ChunkLoops({(NODE, WALK)}) if chunk_loop else ChunkLoops(),
     )
     w.reported = reported
+    w.reports = reports
     for rid in rids:
         w.lifecycle.add(rid, rid)
     return w
@@ -211,6 +221,16 @@ def _postprocess(
     return batch, runtime, w
 
 
+def test_prepare_inputs_receives_the_final_stream_flag_per_request():
+    sub = _Sub()
+    _engine(sub).prepare_inputs(_batch([1, 2, 3], final={2}))
+    assert sub.seen_final == {1: False, 2: True, 3: False}
+
+    sub = _Sub()
+    _engine(sub).prepare_inputs(_batch([1], streams=False))
+    assert sub.seen_final == {1: False}
+
+
 def test_a_row_dropped_by_prepare_inputs_does_not_end_its_streams():
     batch = _batch([1, 2])
     _engine(_Sub(bad={2})).prepare_inputs(batch)
@@ -222,7 +242,8 @@ def test_a_row_dropped_by_prepare_inputs_does_not_end_its_streams():
 def test_a_failed_prepare_inputs_row_does_not_fail_the_batch():
     batch, runtime, w = _postprocess(_Sub(bad={2}, stage="prepare"))
     assert runtime.stopped == [1]
-    assert set(w.reported) == {2}
+    assert [set(r) for r in w.reports] == [{2}]
+    assert batch.failed_requests == {}
 
 
 def test_a_row_that_declines_its_final_chunk_still_ends_its_streams():
@@ -238,9 +259,28 @@ def test_a_row_that_declines_its_final_chunk_still_ends_its_streams():
 def test_a_failed_check_stop_row_does_not_fail_the_batch():
     batch, runtime, w = _postprocess(_Sub(bad={2}, stage="check_stop"))
     assert runtime.stopped == [1]
-    assert set(w.reported) == {2}
+    assert [set(r) for r in w.reports] == [{2}]
+    assert batch.failed_requests == {}
+    assert batch.request_ids == [1]
+    assert set(batch.per_request_info) == {1}
     assert batch.final_stream_rids == {1}
     assert batch.partition_done_rids == {1}
+
+
+def test_prepare_and_check_stop_failures_are_each_reported_once():
+    """Wave 1 (prepare_inputs) clears ``failed_requests`` when handled, so a
+    later wave 2 (check_stop) failure on another row is reported on its own
+    and wave 1 is never reported twice."""
+    batch, runtime, w = _postprocess(
+        _Sub(bad={2}, stage="prepare", stops={1: {END_PARTITION}}),
+        rids=(1, 2, 3), cached=(2, 3),
+    )
+    assert [set(r) for r in w.reports] == [{2}, {1}]
+    assert batch.failed_requests == {}
+    assert batch.request_ids == [3]
+    assert set(batch.per_request_info) == {3}
+    assert batch.cached_rids == {3}
+    assert runtime.stopped == [3]
 
 
 def test_a_row_that_overstayed_its_loop_stop_is_not_stopped_again():

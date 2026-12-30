@@ -235,12 +235,28 @@ class ModelIntegrationTests(unittest.TestCase):
             torch.testing.assert_close(batched[rid]["image_embeds"][0], single["image_embeds"][0])
 
     def test_load_dtype_and_reject_a_missing_checkpoint(self):
+        # Fail before the parameter constructor allocates any storage.
+        with patch("mstar.model.command_a_plus.components.language_model.CommandAPlusForCausalLM") as constructor:
+            with self.assertRaisesRegex(FileNotFoundError, "obtain the checkpoint explicitly"):
+                self.model.get_submodule("LLM")
+            constructor.assert_not_called()
         save_file(checkpoint(self.model.config), Path(self.directory) / "model.safetensors")
         node = self.model.get_submodule("LLM", precision=NodePrecision(torch.bfloat16))
         self.assertTrue(all(p.dtype == torch.bfloat16 and not p.is_meta for p in node.parameters()))
         self.assertFalse(node.training)
         with self.assertRaisesRegex(ValueError, "local checkpoint"):
             CommandAPlusModel("unavailable/repository")
+
+    def test_metadata_download_is_pinned_and_excludes_weights(self):
+        from mstar.model.command_a_plus.assets import CHECKPOINT_REVISION, METADATA_FILES, MODEL_ID, resolve_metadata
+
+        with patch("huggingface_hub.snapshot_download", return_value="/tmp/metadata") as download:
+            self.assertEqual(resolve_metadata(MODEL_ID, "/tmp/cache"), Path("/tmp/metadata"))
+            download.assert_called_once_with(
+                repo_id=MODEL_ID, revision=CHECKPOINT_REVISION,
+                cache_dir="/tmp/cache", allow_patterns=list(METADATA_FILES),
+            )
+        self.assertFalse(any(name.endswith(".safetensors") or "*" in name for name in METADATA_FILES))
 
     def test_two_walks_construct_one_tp8_node_group(self):
         import yaml

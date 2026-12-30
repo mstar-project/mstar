@@ -12,7 +12,7 @@ The neighbouring pieces are covered elsewhere:
 * engine-side attribution (admit refusals, per-rid stage failures) ->
   ``test_admit_failure_handling.py``
 * excising a reported failure from the finished batch ->
-  ``test_failed_request_reporting.py``
+  ``test_dropped_row_stream_stop.py``
 * the scheduler refusing to schedule a failed rid ->
   ``test_micro_scheduler.py``
 * the conductor's teardown drain barrier -> ``test_teardown_barrier.py``

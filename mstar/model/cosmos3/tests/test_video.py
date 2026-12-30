@@ -1,10 +1,11 @@
-"""Tests for the Cosmos3 t2v / i2v path (video packing + conditioning).
+"""Tests for the Cosmos3 t2i / t2v / i2v path (packing, mRoPE, conditioning).
 
-CPU-safe unit tests (tiny config / stub tokenizer) cover the video prompt
-templates, fps-modulated temporal mRoPE, the conditioned (image-to-video) vs
-all-noisy (text-to-video) frame layout, and a multi-frame forward smoke test. An
-optional GPU integration test (gated on ``COSMOS3_NANO_DIR`` + CUDA + diffusers)
-checks the fused t2v / i2v output against the diffusers ``Cosmos3OmniPipeline``.
+CPU-safe unit tests (tiny config / stub tokenizer) cover patchify/unpatchify,
+the prompt templates, 3D text/VAE mRoPE with fps modulation, the conditioned
+(image-to-video) vs all-noisy (text-to-video) frame layout, and a multi-frame
+forward smoke test. Optional GPU integration tests (gated on
+``COSMOS3_NANO_DIR`` + CUDA + diffusers) check t2i / t2v / i2v output against
+the diffusers ``Cosmos3OmniPipeline``.
 
 Run CPU only:  python3 test_video.py
 Run with GPU:  COSMOS3_NANO_DIR=<snap> python3 test_video.py
@@ -12,6 +13,7 @@ Run with GPU:  COSMOS3_NANO_DIR=<snap> python3 test_video.py
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 
@@ -20,6 +22,7 @@ import torch
 
 from mstar.model.cosmos3.components.packing import (
     build_static_inputs,
+    get_3d_mrope_ids_text_tokens,
     get_3d_mrope_ids_vae_tokens,
     tokenize_prompt,
 )
@@ -61,6 +64,21 @@ class _StubTokenizer:
         return {"input_ids": [1, 2, 3]}
 
 
+def test_patchify_unpatchify_roundtrip() -> None:
+    cfg = _tiny_config()
+    model = Cosmos3OmniTransformer(cfg)
+    p = cfg.latent_patch_size
+    x = torch.randn(1, cfg.latent_channel, 1, 4 * p, 3 * p)
+    packed, orig_shapes = model._patchify_and_pack_latents([x])
+    assert packed.shape == (1 * 4 * 3, cfg.patch_latent_dim), packed.shape
+    assert orig_shapes == [(1, 4 * p, 3 * p)], orig_shapes
+    recovered = model._unpatchify_and_unpack_latents(
+        packed, [(1, 4, 3)], [torch.arange(1)], orig_shapes
+    )[0]
+    assert recovered.shape == x.shape
+    assert torch.allclose(recovered, x, atol=1e-6), (recovered - x).abs().max()
+
+
 def test_video_prompt_templates() -> None:
     tok = _StubTokenizer()
     cond, uncond = tokenize_prompt(tok, "a cat", "bad", num_frames=48, height=720, width=1280, fps=24.0)
@@ -98,9 +116,17 @@ def test_video_mrope_fps_modulation() -> None:
     assert ids12.dtype == torch.float32
     assert ids12[0].tolist() == [100.0, 102.0, 104.0]
     assert ids24[0].tolist() == [100.0, 101.0, 102.0]
-    # A single frame disables fps modulation (image mode) -> integer positions.
-    ids1, _ = get_3d_mrope_ids_vae_tokens(grid_t=1, grid_h=2, grid_w=2, temporal_offset=5, fps=24.0)
-    assert ids1.dtype == torch.long and ids1[0].tolist() == [5, 5, 5, 5]
+    # Text mRoPE repeats the linear offset across all 3 axes.
+    txt_ids, nxt = get_3d_mrope_ids_text_tokens(num_tokens=5, temporal_offset=3)
+    assert txt_ids.shape == (3, 5)
+    assert torch.equal(txt_ids[0], txt_ids[1]) and torch.equal(txt_ids[1], txt_ids[2])
+    assert txt_ids[0].tolist() == [3, 4, 5, 6, 7] and nxt == 8
+    # A single frame disables fps modulation (image mode) -> integer positions and plain h/w grids.
+    ids1, _ = get_3d_mrope_ids_vae_tokens(grid_t=1, grid_h=2, grid_w=3, temporal_offset=10, fps=24.0)
+    assert ids1.dtype == torch.long and ids1.shape == (3, 6)
+    assert ids1[0].tolist() == [10] * 6
+    assert ids1[1].tolist() == [0, 0, 0, 1, 1, 1]
+    assert ids1[2].tolist() == [0, 1, 2, 0, 1, 2]
 
 
 def test_video_packing_t2v_vs_i2v() -> None:
@@ -166,23 +192,30 @@ _GPU_CACHE: dict = {}
 _V_FRAMES, _V_RES, _V_STEPS, _V_GS = 17, 256, 15, 6.0
 
 
+@contextlib.contextmanager
+def _deterministic():
+    prev = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(prev, warn_only=prev_warn)
+
+
 def _gpu_setup():
     if "ctx" in _GPU_CACHE:
         return _GPU_CACHE["ctx"]
     snap = os.environ.get("COSMOS3_NANO_DIR")
     if not snap or not torch.cuda.is_available():
-        _GPU_CACHE["ctx"] = None
-        return None
+        pytest.skip("needs COSMOS3_NANO_DIR + CUDA")
     try:
         from diffusers import AutoencoderKLWan, UniPCMultistepScheduler
         from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer as DTr
         from diffusers.pipelines.cosmos.pipeline_cosmos3_omni import Cosmos3OmniPipeline
         from transformers import AutoTokenizer
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped video parity: diffusers/transformers unavailable: {exc})")
-        _GPU_CACHE["ctx"] = None
-        return None
-    torch.use_deterministic_algorithms(True, warn_only=True)
+    except ImportError as exc:
+        pytest.skip(f"diffusers/transformers unavailable: {exc}")
     from mstar.model.cosmos3.cosmos3_model import Cosmos3Model
     from mstar.model.cosmos3.tests.pipeline import Cosmos3Pipeline
 
@@ -201,9 +234,6 @@ def _gpu_setup():
 
 def _video_parity(mode: str) -> None:
     ctx = _gpu_setup()
-    if ctx is None:
-        print(f"  (skipped {mode} parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
     import json
 
     from PIL import Image
@@ -215,26 +245,61 @@ def _video_parity(mode: str) -> None:
         from diffusers.pipelines.cosmos import pipeline_cosmos3_omni
 
         if not hasattr(pipeline_cosmos3_omni, "_preprocess_conditioning_image"):
-            print("  (skipped i2v parity: diffusers before 0.40 stretches the conditioning image, mstar crops it)")
-            return
+            pytest.skip("diffusers before 0.40 stretches the conditioning image, mstar crops it")
     asset = os.path.join(snap, "assets", "example_i2v_prompt.json" if is_i2v else "example_t2v_prompt.json")
     with open(asset) as f:
         prompt = json.load(f)["temporal_caption"]
     image = (
         Image.open(os.path.join(snap, "assets", "example_i2v_input.jpg")).convert("RGB") if is_i2v else None
     )
-    gen = torch.Generator(device=dev).manual_seed(0)
-    init, _ = mpipe._prepare_latents(image, _V_FRAMES, _V_RES, _V_RES, gen, None, dev, dtype)
-    common = dict(prompt=prompt, negative_prompt="", num_frames=_V_FRAMES, height=_V_RES, width=_V_RES,
-                  num_inference_steps=_V_STEPS, guidance_scale=_V_GS, fps=24.0)
-    lat_d = dpipe(image=image, latents=init.clone(), output_type="latent", enable_safety_check=False, **common)[0]
-    lat_m = mpipe(image=image, latents=init.clone(), decode=False, **common)
-    img_d = mpipe._decode(lat_d.reshape(lat_m.shape).to(dtype)).squeeze().float().cpu()
-    img_m = mpipe._decode(lat_m).squeeze().float().cpu()
+    with _deterministic():
+        gen = torch.Generator(device=dev).manual_seed(0)
+        init, _ = mpipe._prepare_latents(image, _V_FRAMES, _V_RES, _V_RES, gen, None, dev, dtype)
+        common = dict(prompt=prompt, negative_prompt="", num_frames=_V_FRAMES, height=_V_RES, width=_V_RES,
+                      num_inference_steps=_V_STEPS, guidance_scale=_V_GS, fps=24.0)
+        lat_d = dpipe(image=image, latents=init.clone(), output_type="latent", enable_safety_check=False, **common)[0]
+        lat_m = mpipe(image=image, latents=init.clone(), decode=False, **common)
+        img_d = mpipe._decode(lat_d.reshape(lat_m.shape).to(dtype)).squeeze().float().cpu()
+        img_m = mpipe._decode(lat_m).squeeze().float().cpu()
     mse = (img_d - img_m).pow(2).mean().item()
     psnr = float("inf") if mse == 0 else -10 * math.log10(mse)
     assert psnr >= 30, f"{mode} video PSNR {psnr:.2f} < 30 (MSE {mse:.3e})"
     print(f"  {mode} parity PSNR={psnr:.2f} dB")
+
+
+def test_t2i_parity_vs_diffusers() -> None:
+    """GPU integration: mstar DiT swapped into the diffusers pipeline yields a
+    matching t2i image (deterministic cuBLAS). Skipped without GPU/checkpoint."""
+    ctx = _gpu_setup()
+    dpipe, mtr, dev, dtype = ctx["dpipe"], ctx["mpipe"].transformer, ctx["device"], ctx["dtype"]
+
+    def gen():
+        return dpipe(
+            prompt="A red cube on a wooden table.", negative_prompt="", num_frames=1,
+            height=256, width=256, num_inference_steps=4, guidance_scale=6.0,
+            generator=torch.Generator(device=dev).manual_seed(0),
+            output_type="pt", enable_safety_check=False,
+        ).video[0].float().cpu()
+
+    unset = object()
+    prev_dtype = getattr(mtr, "dtype", unset)
+    orig = dpipe.transformer
+    with _deterministic():
+        img_d = gen()
+        mtr.dtype = dtype
+        try:
+            dpipe.transformer = mtr
+            img_m = gen()
+        finally:
+            dpipe.transformer = orig
+            if prev_dtype is unset:
+                delattr(mtr, "dtype")
+            else:
+                mtr.dtype = prev_dtype
+    mse = (img_d - img_m).pow(2).mean().item()
+    psnr = float("inf") if mse == 0 else -10 * math.log10(mse)
+    assert psnr >= 30, f"t2i image PSNR {psnr:.2f} < 30 (MSE {mse:.3e})"
+    print(f"  t2i parity PSNR={psnr:.2f} dB")
 
 
 def test_t2v_parity_vs_diffusers() -> None:
@@ -248,11 +313,13 @@ def test_i2v_parity_vs_diffusers() -> None:
 def _main() -> None:
     failures = []
     tests = [
+        ("patchify_unpatchify_roundtrip", test_patchify_unpatchify_roundtrip),
         ("video_prompt_templates", test_video_prompt_templates),
         ("image_prompt_has_no_duration", test_image_prompt_has_no_duration),
         ("video_mrope_fps_modulation", test_video_mrope_fps_modulation),
         ("video_packing_t2v_vs_i2v", test_video_packing_t2v_vs_i2v),
         ("video_forward_smoke_cpu", test_video_forward_smoke_cpu),
+        ("t2i_parity_vs_diffusers", test_t2i_parity_vs_diffusers),
         ("t2v_parity_vs_diffusers", test_t2v_parity_vs_diffusers),
         ("i2v_parity_vs_diffusers", test_i2v_parity_vs_diffusers),
     ]
@@ -260,6 +327,8 @@ def _main() -> None:
         try:
             fn()
             print(f"PASS  {name}")
+        except pytest.skip.Exception as exc:
+            print(f"SKIP  {name}: {exc}")
         except Exception as exc:  # noqa: BLE001
             failures.append((name, exc))
             print(f"FAIL  {name}: {exc!r}")

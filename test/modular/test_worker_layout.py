@@ -211,5 +211,27 @@ def test_a_combined_walk_spanning_tp_groups_is_refused():
         _derive(_model(combined=COMBINED), walks=("consume", "again"), sharding=SPLIT)
 
 
-def test_a_combined_walk_half_on_another_worker_is_not_refused():
-    assert _derive(_model(combined=COMBINED), sharding=SPLIT).combined_walk_of == COMBINED
+@pytest.mark.parametrize("section_walk, walks", [
+    ("consume", ("consume",)),
+    ("consume", ("again",)),
+    ("produce", ("produce",)),  # another worker's node
+])
+def test_a_combined_walk_half_on_another_worker_is_not_refused(section_walk, walks):
+    layout = _derive(_model(combined=COMBINED), section=_walks()[section_walk], walks=walks, sharding=SPLIT)
+    assert layout.combined_walk_of == COMBINED
+
+
+@pytest.mark.parametrize("groups, allowed", [
+    ([], True),                                                                         # no TP at all
+    ([SimpleNamespace(nodes={"consumer"}, graph_walks=None, tp_size=2)], True),         # one shared group
+    ([SimpleNamespace(nodes={"consumer"}, graph_walks={"consume"}, tp_size=1)], True),  # size 1 counts as none
+    ([SimpleNamespace(nodes={"consumer"}, graph_walks={"consume"}, tp_size=2)], False), # half-covered walk
+])
+def test_combined_walk_tp_group_rules(groups, allowed):
+    sharding = SimpleNamespace(groups=groups)
+    if allowed:
+        layout = _derive(_model(combined=COMBINED), walks=("consume", "again"), sharding=sharding)
+        assert layout.combined_walk_of == COMBINED
+    else:
+        with pytest.raises(ValueError, match="spans TP groups"):
+            _derive(_model(combined=COMBINED), walks=("consume", "again"), sharding=sharding)
