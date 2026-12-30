@@ -82,7 +82,7 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `load_video(filepath: str, device: str)`. Decode the video and return its frame tensor and timing metadata.
 
-- `max_input_files() → dict[str, int]`. Return a per-modality attachment cap. Unlisted modalities use the deployment-wide media cap.
+- `max_input_files() → dict[str, int]`. Return a per-modality attachment cap. Set a cap of `0` for unsupported modalities. The data worker rejects requests over a cap with HTTP 400 before decoding any file. Unlisted modalities use the deployment-wide media cap.
 
 - `robot_io() → RobotIO | None`. Return the robot observation and action shapes for the openpi bridge, or None.
 

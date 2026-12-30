@@ -282,6 +282,9 @@ class OrpheusModel(Model):
     # Model ABC: prompt processing
     # -------------------------------------------------------------------
 
+    def max_input_files(self) -> dict[str, int]:
+        return {"image": 0, "audio": 0, "video": 0}
+
     def process_prompt(
         self,
         prompt: str | None,

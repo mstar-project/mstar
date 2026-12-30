@@ -240,13 +240,13 @@ def test_process_prompt_builds_features_and_prompt():
         assert set(out.metadata) == {MEDIA_LAYOUT, "state_layout", "keyed_spans"}
     assert torch.equal(out.new_input_tensors["audio"][0], wave)  # samples as they are; the encoder makes the mel
 
-    # the request's layout and any other attachment are ignored, as they always were
+    # Direct calls ignore the layout and extra tensors. The data worker refuses image uploads.
     other = model.process_prompt(
         None, ["image", "audio", "audio"], ["text"], {"audio_inputs": [wave], "image_inputs": [torch.zeros(3, 4, 4)]},
         language="en",
     )
     assert ids_of(other) == model.tokenizer.encode(model.prompt_text(n_tokens, "", "English"))
-    assert model.max_input_files() == {}
+    assert model.max_input_files() == {"audio": 1, "image": 0, "video": 0}
 
     short = model.process_prompt(None, ["audio"], ["text"], {"audio_inputs": [torch.randn(1600)]})
     assert short.new_input_tensors["audio"][0].numel() == 8000  # padded to 0.5 s

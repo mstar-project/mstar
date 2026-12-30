@@ -147,7 +147,7 @@ class ParakeetModel(Model):
         return frozenset({"language"})
 
     def max_input_files(self) -> dict[str, int]:
-        return {"audio": 1}
+        return {"audio": 1, "image": 0, "video": 0}
 
     def walk_plan(
         self,

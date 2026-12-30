@@ -316,6 +316,9 @@ class VoxCPM2Model(Model):
 
     # -- API preprocessing ----------------------------------------------------
 
+    def max_input_files(self) -> dict[str, int]:
+        return {"audio": 1, "image": 0, "video": 0}
+
     def load_audio(self, filepath: str, device: str) -> TensorAndMetadata:
         """A reference clip as 16 kHz mono float32, resampled as ``librosa.load`` does (soxr HQ)."""
         import soundfile

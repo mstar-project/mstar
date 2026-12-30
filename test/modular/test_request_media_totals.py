@@ -101,12 +101,45 @@ def _status(wt, error):
 
 
 ONE_CLIP_MODELS = [
+    ("mstar.model.canary.canary_model", "CanaryModel"),
+    ("mstar.model.canary_qwen.canary_qwen_model", "CanaryQwenModel"),
+    ("mstar.model.parakeet.parakeet_model", "ParakeetModel"),
+    ("mstar.model.qwen3_asr.qwen3_asr_model", "Qwen3ASRModel"),
+    ("mstar.model.omnilingual_asr.omnilingual_asr_model", "OmnilingualASRModel"),
+    ("mstar.model.cosyvoice3.cosyvoice3_model", "CosyVoice3Model"),
+    ("mstar.model.fish_s2_pro.fish_s2_pro_model", "FishS2ProModel"),
+    ("mstar.model.voxcpm2.voxcpm2_model", "VoxCPM2Model"),
     ("mstar.model.qwen3_tts.qwen3_tts_model", "Qwen3TTSModel"),
     ("mstar.model.chatterbox.chatterbox_model", "ChatterboxModel"),
     ("mstar.model.whisper.whisper_model", "WhisperModel"),
     ("mstar.model.higgs_audio.higgs_audio_model", "HiggsAudioModel"),
     ("mstar.model.omnivoice.omnivoice_model", "OmniVoiceModel"),
 ]
+
+
+@pytest.mark.parametrize("module, cls", ONE_CLIP_MODELS)
+def test_one_clip_file_limits(module, cls):
+    model = object.__new__(getattr(importlib.import_module(module), cls))
+    assert model.max_input_files() == {"audio": 1, "image": 0, "video": 0}
+
+
+@pytest.mark.parametrize("module, cls", [
+    ("mstar.model.kokoro.kokoro_model", "KokoroModel"),
+    ("mstar.model.orpheus.orpheus_model", "OrpheusModel"),
+    ("mstar.model.z_image.z_image_model", "ZImageModel"),
+])
+def test_text_only_file_limits(module, cls):
+    model = object.__new__(getattr(importlib.import_module(module), cls))
+    assert model.max_input_files() == {"image": 0, "audio": 0, "video": 0}
+
+
+@pytest.mark.parametrize("num_cameras", [1, 3])
+def test_pi05_file_limits(num_cameras):
+    from mstar.model.pi05.pi05_model import Pi05Model
+
+    model = object.__new__(Pi05Model)
+    model.config = types.SimpleNamespace(num_cameras=num_cameras)
+    assert model.max_input_files() == {"image": num_cameras, "audio": 0, "video": 0}
 
 
 def _one_clip_model(module, cls, loaded):
@@ -144,6 +177,8 @@ def test_one_ordinary_clip_still_loads(tmp_path, headers, module, cls):
     ("mstar.model.flux2_klein.flux2_klein_model", "Flux2KleinModel", "video"),
     ("mstar.model.omnivoice.omnivoice_model", "OmniVoiceModel", "image"),
     ("mstar.model.omnivoice.omnivoice_model", "OmniVoiceModel", "video"),
+    ("mstar.model.qwen3_asr.qwen3_asr_model", "Qwen3ASRModel", "image"),
+    ("mstar.model.kokoro.kokoro_model", "KokoroModel", "audio"),
 ])
 def test_a_file_the_model_cannot_use_is_refused_before_it_is_decoded(monkeypatch, module, cls, modality):
     loaded = []
