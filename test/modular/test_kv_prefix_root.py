@@ -248,14 +248,18 @@ def test_the_root_changes_with_a_drafter_s_checkpoint(tmp_path):
 # ── where the cache stays shut ──────────────────────────────────────────
 
 
-def test_a_rank_above_one_never_opens_its_index():
+def test_a_cache_kept_shut_above_one_rank_says_why(caplog):
     kv = _kv()
+    kv.config.deployed_shut = "its nodes run on different ranks"
 
-    _root(kv=kv, instance={"LLM": 2})
+    with caplog.at_level(logging.INFO, logger=Engine.__module__):
+        _root(kv=kv, model=_Declaring(), instance={"LLM": 2})
 
     assert kv._index is None and kv._prefix_root is None, (
         "the index opened at a world size that cannot agree on a match length"
     )
+    line, = (r.getMessage() for r in caplog.records if "prefix cache off" in r.getMessage())
+    assert KV in line and "its nodes run on different ranks" in line
 
 
 def test_a_deployment_can_turn_the_cache_off():
@@ -322,10 +326,10 @@ def test_the_index_opens_empty():
 # ── what the engine says when it opens ──────────────────────────────────
 
 
-def _said_at_load(caplog, kv, model) -> tuple[list[str], list[str]]:
-    """The engine's info and warning lines from opening ``kv``."""
+def _said_at_load(caplog, kv, model, ranks=1) -> tuple[list[str], list[str]]:
+    """The engine's info and warning lines from opening ``kv`` over ``ranks`` ranks."""
     with caplog.at_level(logging.INFO, logger=Engine.__module__):
-        _root(kv=kv, model=model)
+        _root(kv=kv, model=model, instance={"LLM": ranks})
     said = [r for r in caplog.records if r.name == Engine.__module__]
     return (
         [r.getMessage() for r in said if r.levelno == logging.INFO],
@@ -358,6 +362,15 @@ def test_a_keyed_node_without_host_pages_is_warned_its_decode_can_hold(caplog):
     assert "max_concurrent_requests" in warnings[0], (
         "the warning names one way out of a full pool and not the other"
     )
+
+
+def test_above_one_rank_the_warning_offers_no_host_pages(caplog):
+    _, (warning,) = _said_at_load(
+        caplog, _kv(prefix_cache_salt="deployment", prefix_cache_tp=True), _Declaring(), ranks=2,
+    )
+
+    assert "max_concurrent_requests" in warning
+    assert "gives the worker a victim" not in warning, "the warning's advice would shut the cache"
 
 
 @pytest.mark.parametrize("overrides, model", [

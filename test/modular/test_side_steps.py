@@ -8,6 +8,7 @@ lane filter, and which configs the startup decision refuses.
 """
 from __future__ import annotations
 
+import threading
 from concurrent.futures import Future
 from types import SimpleNamespace
 
@@ -170,7 +171,7 @@ def test_the_submitted_step_takes_the_lane_body_and_lifts_the_launch_fence(monke
     executor = make_worker(device=torch.device("cpu")).executor
     executor._body = lambda *a: _OUTPUTS
     executor.lane_stream(SIDE_LANE)
-    node_batch = SimpleNamespace(launch_started_event=None)
+    node_batch = SimpleNamespace(launch_started_event=None, commit_done=threading.Event())
     with ThreadPool(max_workers=1) as pool:
         executor._gpu_pool = pool
         future = executor._submit_gpu_step(_batch([1]), node_batch, None, SIDE_LANE)
