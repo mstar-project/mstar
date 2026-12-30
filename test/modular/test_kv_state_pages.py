@@ -503,3 +503,107 @@ def test_a_state_that_comes_back_after_its_request_left_is_still_filed():
     assert states.find(key) is not None, "the next request brings the same state back again"
     kv.assert_pages_conserved()
     kv._index.assert_evictable()
+
+
+def test_a_state_waits_for_the_host_pages_of_copies_under_way():
+    """Those pages can be evicted once they land, so a host with no room for the state now has some soon."""
+    kv, states = _with_host(host_pages=9)
+    test_kv_host_index._serve(kv, "z", [token + 1000 for token in PROMPT])
+    kv.remove_request("z")
+    kv.after_output_copy(test_kv_prefix_offload._commit(kv))
+    assert len(kv._cpu_pool.written_out) == 6 and kv._host_writes.landing
+    test_kv_host_index._serve(kv, "a", PROMPT[:HOST_PAGE + 2])
+    key = kv.chain_key("a", "main", 1)
+    pages = states.reserve(states.unfiled(key))
+    assert states.file(states.unfiled(key), pages, key)
+    states.copy_to_host(states.filed(key))
+    kv.remove_request("a")
+
+    kv.after_output_copy(test_kv_prefix_offload._commit(kv))
+    assert len(kv._cpu_pool.written_out) == 7 and states.filed(key) in kv._host_writes.queued
+    while kv.start_host_copy() is not None:
+        kv._cpu_pool.land()
+        kv._host_writes._allowance.refill()
+
+    assert kv._cpu_pool.index.entry(states.filed(key)) is not None, "a's next turn computes its prompt again"
+    kv.assert_pages_conserved()
+
+
+def _poisoned_chat_on_host(monkeypatch):
+    """A chat whose KV pages hold 3 and whose state holds 1, on the host alone, in a pool that fills each page it hands
+    out with NaN. A copy back writes its pages when it lands. Returns the pool, its states, the state's key and the
+    copies on their way."""
+    kv, states = _with_host()
+    kv.kv_cache.tensor.fill_(3.0)
+    key = _chat_on_host(kv, states, {6: 1.0})[6]
+    kv._evict(40)
+    monkeypatch.setattr(manager_mod, "_POISON_PAGES", True)
+    running, copy_in, land = [], kv._cpu_pool.copy_in, kv._cpu_pool.land
+
+    def lands():
+        while running:
+            copy_in(None, running.pop(0))
+        land()
+
+    kv._cpu_pool.copy_in = lambda _, copies: running.append(copies)
+    kv._cpu_pool.land = lands
+    return kv, states, key, running
+
+
+def _poisoned(kv: KVManager, pages: list[int]) -> bool:
+    return bool(kv.kv_cache.tensor[:, pages].isnan().any())
+
+
+def test_a_copy_back_cancelled_midway_keeps_its_pages_until_it_lands(monkeypatch):
+    """Handed to another request before then, they'd be written under it."""
+    kv, states, key, running = _poisoned_chat_on_host(monkeypatch)
+    test_kv_host_index._ingest(kv, "b", PROMPT + [7])
+    assert not test_kv_host_index._ready(kv, "b")
+    arriving = running[0].gpu
+    kv.remove_request("b")
+    other = [token + 1000 for token in PROMPT]
+    test_kv_host_index._serve(kv, "other", other)
+    held = test_kv_host_index._pages(kv, "other")
+    kv.kv_cache.tensor[:, held] = 5.0
+    assert not set(held) & set(arriving)
+
+    kv._cpu_pool.land()
+
+    assert bool((kv.kv_cache.tensor[:, held] == 5.0).all())
+    test_kv_host_index._ingest(kv, "c", PROMPT + [7])
+    assert test_kv_host_index._ready(kv, "c") and not running, "c brings back pages that are here"
+    assert test_kv_host_index._probe(kv, "c", PROMPT + [7]) == 6 * HOST_PAGE, "the copy landed and wasn't filed"
+    assert bool((kv.kv_cache.tensor[:, test_kv_host_index._pages(kv, "c")[:6]] == 3.0).all())
+    rows = _filled(states, 0.0)
+    states.load(rows, states.find(key))
+    assert bool((rows[0] == 1.0).all())
+    kv.assert_pages_conserved()
+
+
+def test_a_copy_back_that_fails_to_launch_files_nothing_and_its_prompt_is_computed(monkeypatch):
+    """Filed anyway, its pages would hand the next request with the same prompt whatever they held before."""
+    kv, states, key, _ = _poisoned_chat_on_host(monkeypatch)
+    free, on_host, fetch = kv._arena.num_free, kv._cpu_pool.arena.num_free, kv._cpu_pool.fetch
+
+    def fails(gpu_kv_cache, copies):
+        raise RuntimeError("copy failed")
+
+    kv._cpu_pool.fetch = fails
+    test_kv_host_index._ingest(kv, "b", PROMPT + [7])
+    assert not test_kv_host_index._ready(kv, "b"), "copies that did launch can still be writing b's pages"
+    assert not kv._arriving, "another request would wait for this copy"
+    kv._cpu_pool.land()
+    assert test_kv_host_index._ready(kv, "b")
+
+    assert test_kv_host_index._probe(kv, "b", PROMPT + [7]) == 0 and states.find(key) is None
+    assert not kv._host_copies and not kv._index.num_pages()
+    assert (kv._arena.num_free, kv._cpu_pool.arena.num_free) == (free, on_host)
+    kv.assert_pages_conserved()
+
+    kv._cpu_pool.fetch = fetch
+    kv.remove_request("b")
+    test_kv_host_index._ingest(kv, "c", PROMPT + [7])
+    assert not test_kv_host_index._ready(kv, "c")
+    kv._cpu_pool.land()
+    assert test_kv_host_index._ready(kv, "c")
+    assert test_kv_host_index._probe(kv, "c", PROMPT + [7]) == 6 * HOST_PAGE and not _poisoned(kv, kv._index.pages())

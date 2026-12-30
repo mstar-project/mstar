@@ -2728,8 +2728,25 @@ class KVManager(AttentionResource):
             self._add_host_copy(copy)
             stream.host_copy = copy
             self._recount(rid)
-        copy.event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=fresh, cpu=source))
+        self._start_fetch(copy, source)
         return label
+
+    def _start_fetch(self, copy: HostCopy, source: list[int]) -> None:
+        """Queue ``copy``'s copies from the host pages ``source``, without the lock. A copy that fails to launch lands
+        with nothing to file, and its request computes those tokens."""
+        try:
+            event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=copy.pages, cpu=source))
+        except Exception:
+            logger.exception(
+                "KV %s: copying %d cached pages back from the host failed, so %s computes them",
+                self.name, len(copy.pages), copy.rid,
+            )
+            with self._lock:
+                self._forget_arriving(copy)
+                copy.keys, copy.states = [], {}
+            # the copies that did launch still write these pages
+            event = self._cpu_pool.record()
+        copy.event = event
 
     def _state_boundary(self, rooted: list[bytes]) -> tuple[int, dict[bytes, list[int]]]:
         """The furthest of ``rooted``'s pages where every recurrent pool has a saved state, on the device or on the
@@ -4636,12 +4653,12 @@ class KVManager(AttentionResource):
             return self._reload_pages(rid) <= self._reload_room(rid)
 
     def _reload_room(self, rid: str) -> int:
-        """The room ``rid``'s reload may take: its allotment as well when it was allotted for the reload, and
-        otherwise the room alone, since the offload took the pages off the allotment and the reload puts them
-        back."""
+        """The room ``rid``'s reload may take: its allotment as well when it was allotted for the reload, less what
+        it keeps past the reload, and otherwise the room alone, since the offload took the pages off the allotment
+        and the reload puts them back."""
         allotment = self._allotments.get(rid)
         if allotment is not None and allotment.returning is not None:
-            return self._allowance(rid)
+            return self._allowance(rid) - allotment.returning
         return self._room_for(rid)
 
     def _reload_pages(self, rid: str) -> int:
@@ -4745,6 +4762,11 @@ class KVManager(AttentionResource):
         for key in (*copy.keys, *copy.states):
             self._arriving.setdefault(key, copy)
 
+    def _forget_arriving(self, copy: HostCopy) -> None:
+        for key in (*copy.keys, *copy.states):
+            if self._arriving.get(key) is copy:
+                del self._arriving[key]
+
     def _land_host_copies(self) -> None:
         """Under the lock: index the pages of each copy from the host that has landed,
         and drop that copy's references."""
@@ -4764,9 +4786,7 @@ class KVManager(AttentionResource):
                 parent = self._index.page_for(copy.state_at)
                 if parent is not None and self._index.insert(name, page, parent, rest=rest):
                     taken.update(rest)
-            for key in (*copy.keys, *copy.states):
-                if self._arriving.get(key) is copy:
-                    del self._arriving[key]
+            self._forget_arriving(copy)
             self._cpu_pool.arena.release(copy.host_pages)
             self._arena.release([page for page in copy.pages if page not in taken])
             if copy.stream.host_copy is copy:
