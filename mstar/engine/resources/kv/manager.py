@@ -2829,7 +2829,26 @@ class KVManager(AttentionResource):
         return copy
 
     def _start_fetch(self, copy: HostCopy) -> None:
-        copy.event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=copy.pages, cpu=copy.source))
+        """Queue ``copy``'s copies, without the lock. A copy that fails to launch lands with nothing to file, and its
+        request computes those tokens. Above one rank it stops the worker, since the other ranks' copies land."""
+        try:
+            event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=copy.pages, cpu=copy.source))
+        except Exception as exc:
+            if self._orders_host:
+                raise SystemExit(
+                    f"KV {self.name}: copying {len(copy.pages)} cached pages back from the host failed, and the other "
+                    "ranks have theirs"
+                ) from exc
+            logger.exception(
+                "KV %s: copying %d cached pages back from the host failed, so %s computes them",
+                self.name, len(copy.pages), copy.rid,
+            )
+            with self._lock:
+                self._forget_arriving(copy)
+                copy.keys, copy.states = [], {}
+            # the copies that did launch still write these pages
+            event = self._cpu_pool.record()
+        copy.event = event
 
     def _state_boundary(self, rooted: list[bytes]) -> tuple[int, dict[bytes, list[int]]]:
         """The furthest of ``rooted``'s pages where every recurrent pool has a saved state, on the device or on the
@@ -4851,6 +4870,11 @@ class KVManager(AttentionResource):
         for key in (*copy.keys, *copy.states):
             self._arriving.setdefault(key, copy)
 
+    def _forget_arriving(self, copy: HostCopy) -> None:
+        for key in (*copy.keys, *copy.states):
+            if self._arriving.get(key) is copy:
+                del self._arriving[key]
+
     def _index_arrived(self) -> None:
         """Index the pages of every copy from the host that has landed, unless rank 0 orders it."""
         if self._host_copies and not self._orders_host:
@@ -4878,9 +4902,7 @@ class KVManager(AttentionResource):
                 parent = self._index.page_for(copy.state_at)
                 if parent is not None and self._index.insert(name, page, parent, rest=rest):
                     taken.update(rest)
-            for key in (*copy.keys, *copy.states):
-                if self._arriving.get(key) is copy:
-                    del self._arriving[key]
+            self._forget_arriving(copy)
             self._cpu_pool.arena.release(copy.host_pages)
             self._arena.release([page for page in copy.pages if page not in taken])
             if copy.stream.host_copy is copy:

@@ -15,7 +15,7 @@ Every method but `launch` runs under the manager's lock.
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from itertools import takewhile
+from itertools import islice, takewhile
 
 import torch
 
@@ -111,67 +111,66 @@ class HostWrites:
         return min(_WRITE_PAGES, max(1, nbytes // self._page_bytes)) if nbytes else 0
 
     def take_all(self) -> int:
-        """Empty the queue, in pieces a full allowance has room for, and return how many pages were taken. What the
-        host has no room for isn't copied."""
+        """Take every page off the queue, in pieces a full allowance has room for, but those that wait for the copies
+        under way (`take`), and return how many were taken."""
         room, taken = self._pages_in(self._allowance.per_step), 0
-        while self.queued:
-            write = self.take(room, self.commits)
-            if write is None:
-                self.queued.clear()
-            else:
-                taken += len(write.keys)
+        while self.queued and (write := self.take(room, self.commits)) is not None:
+            taken += len(write.keys)
         return taken
 
     def take(self, room: int, done: int) -> HostWrite | None:
         """Up to ``room`` queued pages to copy, among those queued by commit ``done`` or earlier. Each page comes after
         its ancestors that have no copy on the host and none on the way. A recurrent state goes whole, so one larger
-        than the room goes alone."""
+        than the room goes alone.
+
+        A key the host has no room for waits for the copies under way, whose pages can be evicted once they land. With
+        none under way, requests hold the host's pages, and the key is dropped."""
         newest = 0
         keys: list[bytes] = []
         pages: list[list[int]] = []
         taken: set[bytes] = set()
-        anchors: set[int] = set()
+        anchors: list[int] = []
         while self.queued and room > 0:
             key, commits = next(iter(self.queued.items()))
             if commits > done:
                 break
             newest = max(newest, commits)
             chain, anchor = self._unwritten_chain(key, taken)
+            anchored = [anchor] if chain and anchor is not None and anchor not in anchors else []
+            # held while the host's room is counted, so making that room never evicts it
+            self._pool.arena.retain(anchored)
             entries = [self._index.entry(name) for name in chain]
+            host_room = self._pool.room() - sum(map(len, pages))
             fits = 0
-            while fits < len(chain) and (len(entries[fits]) <= room or not pages and not fits):
+            while fits < len(chain) and len(entries[fits]) <= host_room and (
+                len(entries[fits]) <= room or not pages and not fits
+            ):
                 room -= len(entries[fits])
+                host_room -= len(entries[fits])
                 fits += 1
-            if fits < len(chain):
-                # the ancestors that fit go now, and the key waits for a later piece
-                chain, room = chain[:fits], 0
+            if fits:
+                anchors += anchored
             else:
-                del self.queued[key]
-            if chain and anchor is not None:
-                anchors.add(anchor)
-            keys += chain
+                self._pool.arena.release(anchored)
+            keys += chain[:fits]
             pages += entries[:fits]
-            taken.update(chain)
+            taken.update(chain[:fits])
+            no_room = fits < len(chain) and len(entries[fits]) > host_room
+            if fits == len(chain) or no_room and not pages and not self._in_flight:
+                del self.queued[key]
+            else:
+                # the ancestors that fit go now, and the key waits for a later piece
+                break
         if not keys:
             return None
-        # held before `take` evicts, so the eviction passes over them
-        held = list(anchors)
-        self._pool.arena.retain(held)
-        free = self._pool.take(sum(map(len, pages)))
-        host = []
-        for entry in pages:
-            if len(entry) > len(free):
-                break
-            host.append(free[:len(entry)])
-            del free[:len(entry)]
-        self._pool.arena.release(free)
-        if not host:
-            self._pool.arena.release(held)
-            return None
-        del keys[len(host):], pages[len(host):]
+        needed = sum(map(len, pages))
+        host = self._pool.take(needed)
+        assert len(host) == needed, f"the host gave {len(host)} pages of the {needed} it counted room for"
+        free = iter(host)
         write = HostWrite(
-            keys=keys, pages=pages, host_pages=host, parents=[self._index.parent_key(entry[0]) for entry in pages],
-            anchors=held, commits=newest,
+            keys=keys, pages=pages, host_pages=[list(islice(free, len(entry))) for entry in pages],
+            parents=[self._index.parent_key(entry[0]) for entry in pages], anchors=anchors,
+            commits=newest,
         )
         # Listed before the copies launch, so `evicted` cancels the copy of a page another thread evicts and
         # reuses while they launch.

@@ -370,11 +370,12 @@ def test_a_full_host_evicts_cached_pages_for_a_write_and_never_an_offloaded_requ
     _offloaded(kv, "x")
     held = list(_host_pages(kv, "x"))
     keys = _cached(kv, "a", C_PROMPT)
-    assert _host_pages(kv, "x") == held and kv._host_writes.queued == {}, "the drain took x's host pages"
+    assert _host_pages(kv, "x") == held, "the drain took x's host pages"
     _land(kv)
     assert _on_host(kv, keys) == 1, "a key with no host page left was copied"
 
     other = _cached(kv, "c", list(range(900, 900 + PAGE_SIZE)))
+    assert kv._host_writes.queued == {}, "with no copy under way, the keys the host has no room for hold up the rest"
     _land(kv)
     assert _on_host(kv, keys) == 0 and _on_host(kv, other) == 1, "the write did not evict the host's cached page"
 
@@ -444,10 +445,10 @@ def test_a_key_written_again_after_a_cancelled_write_is_cancelled_by_its_next_ev
 
 def test_eviction_takes_pages_still_waiting_for_their_copy_last():
     kv = _manager()
-    take, kv._cpu_pool.take = kv._cpu_pool.take, lambda n: []
+    room, kv._cpu_pool.room = kv._cpu_pool.room, lambda: 0
     # the drain finds no host page for d's keys and drops them, so no copy is coming
     uncopied = _cached(kv, "d", list(range(700, 700 + 6 * PAGE_SIZE)))
-    kv._cpu_pool.take = take
+    kv._cpu_pool.room = room
     copied = _cached(kv, "a", B_PROMPT)
     _land(kv)
     # e's write is issued and never lands, and c's is never issued
