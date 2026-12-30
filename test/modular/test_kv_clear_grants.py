@@ -197,10 +197,11 @@ def test_a_fork_onto_a_longer_stream_shows_nothing_of_another_request():
 
 
 @pytest.mark.parametrize("seed", range(20))
-def test_no_order_of_steps_shows_a_request_what_another_left(seed):
+def test_no_order_of_steps_shows_a_request_what_another_left(monkeypatch, seed):
     """Chunked prompts, decode, verify steps taken back, requests dropped and run over, refused steps and requests that
     leave, in a random order over a few pages. Whatever the pool hands out is NaN, and what a verify step rejects is
-    the request's own."""
+    the request's own. The pool's own check (`MSTAR_KV_POISON_FREE_PAGES`) is on, and stops no step."""
+    monkeypatch.setattr(manager_mod, "_POISON_PAGES", True)
     rng = random.Random(seed)
     kv = _pool(24)
     held = kv.kv_cache.tensor
@@ -254,6 +255,51 @@ def test_no_order_of_steps_shows_a_request_what_another_left(seed):
                 pages = held[:, list(stream.page_indices)].transpose(1, 2).flatten(2, 3)
                 assert (pages[:, :, :stream.stored_len] == 1).all(), "a clear wrote over a stream's tokens"
     kv.assert_pages_conserved()
+
+
+def test_a_poisoned_grant_is_nan_but_for_what_the_pool_clears(monkeypatch):
+    monkeypatch.setattr(manager_mod, "_POISON_PAGES", True)
+    kv = _pool()
+    kv.kv_cache.tensor.zero_()
+    kv.ingest_request("r")
+    _admit(kv, "r", 2 * PAGE + 3)
+
+    first, second, last = _pages(kv, "r")
+    assert kv.kv_cache.tensor[:, [first, second]].isnan().all() and (kv.kv_cache.tensor[:, last] == 0).all()
+
+
+def test_a_poisoned_page_the_pool_forgets_to_clear_stops_the_step(monkeypatch):
+    """`MSTAR_KV_POISON_FREE_PAGES` finds a missed clear with no fmha kernel around, so the CPU tests can."""
+    monkeypatch.setattr(manager_mod, "_POISON_PAGES", True)
+    kv = _pool()
+    kv.ingest_request("r")
+    _admit(kv, "r", PAGE)
+    monkeypatch.setattr(kv, "_record_grant", kv._admit_reserved_pages.append)
+
+    with pytest.raises(AssertionError, match="r/main ends at token 3"):
+        _admit(kv, "r", 3)
+
+
+def _give_back_a_state(kv: KVManager) -> None:
+    """Save a NaN recurrent state over every free page, and evict it."""
+    kv.enable_prefix_cache(b"root")
+    rows = [torch.full((kv._arena.num_free, kv.kv_cache.tensor[:, 0].nbytes // 4), NAN, device=kv.kv_cache.device)]
+    states = kv.keep_states("state", rows)
+    name = states.unfiled(b"writer")
+    pages = states.reserve(name)
+    states.save(name, pages, rows)
+    states.drop(name, pages)
+    assert len(pages) == kv._arena.num_free and kv.kv_cache.tensor[:, pages].isnan().any(-1).all()
+
+
+def test_a_page_a_recurrent_state_held_is_zeroed_past_what_its_next_request_writes():
+    kv = _pool()
+    kv.kv_cache.tensor.zero_()
+    _give_back_a_state(kv)
+    kv.ingest_request("r")
+    _admit(kv, "r", PAGE + 3)
+
+    assert (_past(kv, "r") == 0).all()
 
 
 def test_a_pool_nothing_asked_of_leaves_its_pages():
@@ -581,9 +627,12 @@ def _fmha_pool(clears, stale, kv_heads, dim) -> KVManager:
     return kv
 
 
-def _decode_recycled(clears, stale, heads, kv_heads, dim, lengths) -> torch.Tensor:
-    """A row of each length over the pool's own grants, written as steps write them, then read by the kernel itself."""
+def _decode_recycled(clears, stale, heads, kv_heads, dim, lengths, state=False) -> torch.Tensor:
+    """A row of each length over the pool's own grants, written as steps write them, then read by the kernel itself.
+    With ``state``, a recurrent state held those pages last."""
     kv = _fmha_pool(clears, stale, kv_heads, dim)
+    if state:
+        _give_back_a_state(kv)
     pages, indptr = [], [0]
     for i, n in enumerate(lengths):
         kv.ingest_request(str(i))
@@ -611,6 +660,7 @@ def test_fmha_on_recycled_pages_answers_as_on_fresh_ones(heads, kv_heads, dim):
     fresh = _decode_recycled(False, 0.0, heads, kv_heads, dim, lengths)
     assert fresh.isfinite().all()
     assert torch.equal(_decode_recycled(True, NAN, heads, kv_heads, dim, lengths), fresh)
+    assert torch.equal(_decode_recycled(True, 0.0, heads, kv_heads, dim, lengths, state=True), fresh)
 
 
 @_needs_gpu
