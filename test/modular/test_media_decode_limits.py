@@ -14,7 +14,7 @@ from mstar.model.base import Model
 from mstar.model.components import media_io
 from mstar.model.media_limits import (
     DEFAULT_MAX_IMAGE_PIXELS,
-    MIN_FRAME_PIXELS,
+    MIN_FRAME_BYTES,
     RequestMediaBudget,
     VideoBudget,
     check_image_size,
@@ -214,12 +214,12 @@ def test_model_image_loaders_check_the_header(tmp_path, no_decode):
 
 @pytest.mark.parametrize("value", ["0", "-1", "lots"])
 def test_bad_env_value_is_an_error(monkeypatch, value):
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", value)
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS must be a positive integer"):
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", value)
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES must be a positive integer"):
         VideoBudget()
 
 
-@pytest.mark.parametrize("name", ["MSTAR_MAX_IMAGE_PIXELS", "MSTAR_MAX_VIDEO_PIXELS"])
+@pytest.mark.parametrize("name", ["MSTAR_MAX_IMAGE_PIXELS", "MSTAR_MAX_VIDEO_BYTES"])
 def test_bad_env_value_stops_the_data_worker_at_startup(monkeypatch, name):
     from mstar.api_server.data_worker import PreprocessWorker
 
@@ -293,25 +293,58 @@ def _media_io_without_torchcodec(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "3"])
+def test_video_budget_requires_positive_integer_bytes_per_pixel(value):
+    with pytest.raises(ValueError, match="bytes_per_pixel must be a positive integer"):
+        VideoBudget(bytes_per_pixel=value)
+
+
+def test_default_video_budget_counts_the_float32_copy(monkeypatch):
+    """1,000 frames at 720p fit as uint8 RGB alone, but exceed 3 GiB with the float32 copy."""
+    monkeypatch.delenv("MSTAR_MAX_VIDEO_BYTES", raising=False)
+    rgb = VideoBudget()
+    rgb.add(720, 1280, 1000)
+    assert rgb.bytes == 720 * 1280 * 1000 * 3
+    budget = VideoBudget(bytes_per_pixel=15)
+    assert budget.limit == 3 * (1 << 30)
+    with pytest.raises(ValueError, match=rf"{budget.limit} bytes.*MSTAR_MAX_VIDEO_BYTES"):
+        budget.add(720, 1280, 1000)
+
+
+def test_base_video_loader_charges_both_rgb_tensors(monkeypatch):
+    monkeypatch.delenv("MSTAR_MAX_VIDEO_BYTES", raising=False)
+    _fake_torchcodec(monkeypatch, [], _Metadata(num_frames=1))
+    budget = RequestMediaBudget(num_files=1)
+    with budget.file():
+        video = Model.load_video(None, "clip.mp4", "cpu")
+    assert video.data.dtype == torch.float32
+    assert budget.used["video"] == 64 * 64 * 15
+
+
 def test_base_video_loader_stops_at_the_budget(monkeypatch):
     pulled = []
     _fake_torchcodec(monkeypatch, pulled)
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 4))
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(64 * 64 * 15 * 4))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         Model.load_video(None, "clip.mp4", "cpu")
     assert len(pulled) == 5
 
 
-def test_vjepa2_refuses_sampled_frames_over_the_budget_before_decoding(monkeypatch):
+def test_vjepa2_refuses_sampled_frames_over_the_budget_before_decoding(monkeypatch, tmp_path):
     from mstar.model.vjepa2.vjepa2_model import VJepa2Model
 
     pulled = []
     _fake_torchcodec(monkeypatch, pulled, _Metadata(num_frames=1000, height=64, width=64))
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 63))
     model = object.__new__(VJepa2Model)
     model.config = types.SimpleNamespace(frames_per_clip=64)
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
-        model.load_video("clip.mp4", "cpu")
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"encoded video")
+    required = 64 * 64 * 6 * 64
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required - 1))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
+        model.load_video(str(path), "cpu")
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required))
+    assert len(model.load_video(str(path), "cpu").metadata["sampled_indices"]) == 64
     assert pulled == []
 
 
@@ -438,24 +471,23 @@ def test_cosmos3_pyav_fallback_stops_at_the_budget(tmp_path, monkeypatch):
     path = _mp4(tmp_path / "clip.mp4", frames=10)
     _media_io_without_torchcodec(monkeypatch)
     model = object.__new__(Cosmos3Model)
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 4))
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(64 * 64 * 15 * 4))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         model.load_video(path, "cpu")
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 10))
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(64 * 64 * 15 * 10))
     assert model.load_video(path, "cpu").data.shape[0] == 10
 
 
 def test_a_tiny_frame_counts_as_the_minimum(monkeypatch):
-    """Millions of 2x2 frames fit 2^30 pixels but cost about 2 KB each once
-    decoded; every frame is charged at least MIN_FRAME_PIXELS."""
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(MIN_FRAME_PIXELS * 100))
+    """Even a 2x2 frame costs at least MIN_FRAME_BYTES."""
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(MIN_FRAME_BYTES * 100))
     budget = VideoBudget()
     budget.add(2, 2, 100)
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         budget.add(2, 2)
     budget = VideoBudget()
     budget.add(64, 64, 100)  # a frame at the minimum counts as itself
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         budget.add(64, 64)
 
 
@@ -465,9 +497,9 @@ def test_cosmos3_pyav_fallback_counts_tiny_frames(tmp_path, monkeypatch):
     path = _mp4(tmp_path / "tiny.mp4", frames=30, side=16)
     _media_io_without_torchcodec(monkeypatch)
     model = object.__new__(Cosmos3Model)
-    # 30 frames of 16x16 are 7,680 pixels by area, but 30 minimum frames are over 20
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(MIN_FRAME_PIXELS * 20))
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    # Each 16x16 frame costs less than the minimum even with the float32 copy.
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(MIN_FRAME_BYTES * 20))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         model.load_video(path, "cpu")
 
 
@@ -478,8 +510,13 @@ def test_qwen3_omni_checks_sampled_frames_before_fetch_video(monkeypatch):
         pytest.skip(f"Qwen3-Omni does not import here: {exc}")
 
     fetched = []
+
+    def fetch_video(ele, **_kwargs):
+        fetched.append(ele["video"])
+        return torch.empty(0), 2.0
+
     vision = types.ModuleType("qwen_omni_utils.v2_5.vision_process")
-    vision.fetch_video = lambda *a, **k: fetched.append(a)
+    vision.fetch_video = fetch_video
     vision.smart_nframes = lambda ele, total_frames, video_fps: 64
     vision.VIDEO_READER_BACKENDS = {"torchvision": fetched.append}
     for name in ("qwen_omni_utils", "qwen_omni_utils.v2_5"):
@@ -487,9 +524,14 @@ def test_qwen3_omni_checks_sampled_frames_before_fetch_video(monkeypatch):
     monkeypatch.setitem(sys.modules, "qwen_omni_utils.v2_5.vision_process", vision)
     monkeypatch.setattr(qwen3_omni_model, "probe_video", lambda _path: (10_000, 30.0, 4320, 7680))
     _media_io_with_torchcodec(monkeypatch)
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    required = 4320 * 7680 * 15 * 64
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required - 1))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         qwen3_omni_model.Qwen3OmniModel.load_video(None, "clip.mp4", "cpu")
     assert fetched == []
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required))
+    qwen3_omni_model.Qwen3OmniModel.load_video(None, "clip.mp4", "cpu")
+    assert fetched == ["clip.mp4"]
     from mstar.model.qwen3_omni.video_reader import read_video_whole_budgeted as installed
     assert vision.VIDEO_READER_BACKENDS["torchvision"] is installed
 
@@ -531,16 +573,22 @@ def test_qwen3_omni_without_a_header_count_decodes_with_the_counting_reader(tmp_
     mkv = _mp4(tmp_path / "clip.mkv", frames=10, options={"live": "1"})
     assert probe_video(mkv) is None
     load_video = qwen3_omni_model.Qwen3OmniModel.load_video
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 4))
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    sampled_bytes = 64 * 64 * 15 * 4
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(sampled_bytes))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         load_video(None, mkv, "cpu")
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 20))
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(64 * 64 * 15 * 10))
     assert tuple(load_video(None, mkv, "cpu").data.shape) == (4, 3, 64, 64)
     assert sampled == []
 
     # a header with a frame count is charged first, and the sampled reader then runs
     mp4 = _mp4(tmp_path / "clip.mp4", frames=10)
     assert probe_video(mp4) is not None
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(sampled_bytes - 1))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
+        load_video(None, mp4, "cpu")
+    assert sampled == []
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(sampled_bytes))
     load_video(None, mp4, "cpu")
     assert sampled == [mp4]
     assert vision.VIDEO_READER_BACKENDS["decord"].__wrapped__ is decord
@@ -549,7 +597,7 @@ def test_qwen3_omni_without_a_header_count_decodes_with_the_counting_reader(tmp_
 def test_qwen3_omni_without_torchcodec_counts_the_frames_it_samples(tmp_path, monkeypatch):
     """Where torchcodec does not load, Qwen3-Omni's installed media_io reader
     samples frames through media_io and counts each frame as it decodes."""
-    from mstar.model.qwen3_omni.video_reader import read_video_media_io
+    read_video_media_io = _video_reader.read_video_media_io
 
     vision = types.ModuleType("qwen_omni_utils.v2_5.vision_process")
     vision.calculate_video_frame_range = lambda ele, total, fps: (0, total - 1, total)
@@ -559,9 +607,13 @@ def test_qwen3_omni_without_torchcodec_counts_the_frames_it_samples(tmp_path, mo
     monkeypatch.setitem(sys.modules, "qwen_omni_utils.v2_5.vision_process", vision)
     _media_io_without_torchcodec(monkeypatch)
     path = _mp4(tmp_path / "clip.mp4", frames=10)
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 3))
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    required = 64 * 64 * 15 * 4
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required - 1))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         read_video_media_io({"video": path})
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required))
+    video, _, _ = read_video_media_io({"video": path})
+    assert video.shape == (4, 3, 64, 64)
 
 
 def test_the_whole_clip_reader_counts_frames_as_it_decodes(tmp_path, monkeypatch):
@@ -574,10 +626,11 @@ def test_the_whole_clip_reader_counts_frames_as_it_decodes(tmp_path, monkeypatch
     for name in ("qwen_omni_utils", "qwen_omni_utils.v2_5"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "qwen_omni_utils.v2_5.vision_process", vision)
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 4))
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    required = 64 * 64 * 15 * 10
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required - 1))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         read_video_whole_budgeted({"video": path})
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 20))
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required))
     video, metadata, sample_fps = read_video_whole_budgeted({"video": f"file://{path}"})
     assert video.shape == (4, 3, 64, 64) and video.dtype == torch.uint8
     assert metadata["total_num_frames"] == 10 and metadata["frames_indices"].tolist() == [0, 3, 6, 9]
@@ -786,20 +839,20 @@ def test_too_many_files_are_refused_before_any_is_loaded(tmp_path, monkeypatch):
 def test_a_video_is_charged_its_largest_check_not_their_sum(monkeypatch):
     """A header estimate and the decode after it count the same frames: one
     file is charged the larger, and the next file adds to it."""
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 100))
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(MIN_FRAME_BYTES * 100))
     budget = RequestMediaBudget(num_files=2)
     with budget.file():
         VideoBudget().add(64, 64, 60)
         decode = VideoBudget()
         for _ in range(60):
             decode.add(64, 64)
-    assert budget.used["video"] == 64 * 64 * 60
-    with budget.file(), pytest.raises(ValueError, match="videos decode to more than .* together"):
+    assert budget.used["video"] == MIN_FRAME_BYTES * 60
+    with budget.file(), pytest.raises(ValueError, match="videos decode to more than .* bytes together"):
         VideoBudget().add(64, 64, 60)
 
 
 def test_outside_a_request_each_file_is_checked_alone(monkeypatch):
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 100))
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(MIN_FRAME_BYTES * 100))
     for _ in range(3):
         VideoBudget().add(64, 64, 60)
 
@@ -809,10 +862,10 @@ def test_vjepa2_without_frame_size_in_the_header_decodes_one_frame_to_check(monk
 
     pulled = []
     _fake_torchcodec(monkeypatch, pulled, _Metadata(num_frames=1000, height=None, width=None))
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 63))
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(MIN_FRAME_BYTES * 63))
     model = object.__new__(VJepa2Model)
     model.config = types.SimpleNamespace(frames_per_clip=64)
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         model.load_video("clip.mp4", "cpu")
     assert pulled == [0]
 
@@ -832,13 +885,13 @@ def test_video_decodes_thread_within_the_cpus_the_plan_leaves(monkeypatch, plan,
 
     monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
     monkeypatch.setattr(cpu_plan, "_plan", plan)
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 4))
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(MIN_FRAME_BYTES * 4))
     opened = []
     _fake_torchcodec(monkeypatch, [], opened=opened)
     vjepa2 = object.__new__(VJepa2Model)
     vjepa2.config = types.SimpleNamespace(frames_per_clip=64)
     for load in (lambda: Model.load_video(None, "clip.mp4", "cpu"), lambda: vjepa2.load_video("clip.mp4", "cpu")):
-        with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+        with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
             load()
     assert [kw["num_ffmpeg_threads"] for kw in opened] == [expected, expected]
 
@@ -901,7 +954,7 @@ def test_cosmos3_retries_pyav_on_torchcodec_clip_decode_error(tmp_path, monkeypa
     _media_io_with_torchcodec(monkeypatch)
     monkeypatch.setattr(media_io._TorchcodecVideo, "decode", torchcodec_refuses)
     monkeypatch.setattr(media_io._PyAVVideo, "decode", pyav_succeeds)
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 4))
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(64 * 64 * 15 * 4))
 
     req_budget = RequestMediaBudget(num_files=1)
     with req_budget.file():
@@ -909,7 +962,7 @@ def test_cosmos3_retries_pyav_on_torchcodec_clip_decode_error(tmp_path, monkeypa
     assert pyav_calls == [str(clip)]
     assert out.data.shape == (4, 3, 64, 64) and out.data.dtype == torch.float32
     assert float(out.data.min()) == 1.0 and out.metadata["average_fps"] == 12.0
-    assert req_budget.used["video"] == 64 * 64 * 4
+    assert req_budget.used["video"] == 64 * 64 * 15 * 4
 
     # 2. Missing file does NOT retry PyAV
     pyav_calls.clear()
@@ -938,7 +991,7 @@ def test_cosmos3_retries_pyav_on_torchcodec_clip_decode_error(tmp_path, monkeypa
         on_frames(64, 64, 5)
 
     monkeypatch.setattr(media_io._TorchcodecVideo, "decode", over_budget)
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         model.load_video(str(clip), "cpu")
     assert pyav_calls == []
 
@@ -1040,11 +1093,11 @@ def test_pyav_duplicate_indices_charge_full_output_count_before_allocating(monke
     assert sum(count for _, _, count in told) == 3
 
     # Budget with capacity 2 refuses [0, 0, 1] before allocating the 3-frame tensor
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 2))
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(MIN_FRAME_BYTES * 2))
     stacked = []
     real_stack = torch.stack
     monkeypatch.setattr(torch, "stack", lambda tensors: stacked.append(len(tensors)) or real_stack(tensors))
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         media_io._PyAVVideo().decode("clip.mp4", indices=[0, 0, 1], device="cpu", on_frames=VideoBudget().add)
     assert stacked == []
 
@@ -1059,8 +1112,8 @@ def test_pyav_on_frames_charges_each_frames_changed_dimensions(monkeypatch):
     assert told == [(96, 128, 2)]
 
     # Budget fits two 64x64 frames but not two 96x128 frames
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 2))
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(MIN_FRAME_BYTES * 2))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         media_io._PyAVVideo().decode("clip.mp4", indices=[1, 1], device="cpu", on_frames=VideoBudget().add)
 
 

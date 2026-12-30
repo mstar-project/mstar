@@ -949,11 +949,12 @@ class Qwen3OmniModel(Model):
         vp = importlib.import_module("qwen_omni_utils.v2_5.vision_process")
 
         install_budgeted_readers(vp.VIDEO_READER_BACKENDS, vp)
-        # the sampled readers decode the frames fetch_video samples, at full size before resizing them
+        # Charge each full-size sample for uint8 RGB (3 B/px) and fetch_video's float32 copy (12 B/px).
         probe = probe_video(filepath)
         if probe is not None:
             total, fps, height, width = probe
-            VideoBudget().add(height, width, vp.smart_nframes({"video": filepath}, total_frames=total, video_fps=fps))
+            nframes = vp.smart_nframes({"video": filepath}, total_frames=total, video_fps=fps)
+            VideoBudget(bytes_per_pixel=15).add(height, width, nframes)
         with header_charged(probe is not None):
             video_input, video_sample_fps = vp.fetch_video(
                 {"video": filepath},

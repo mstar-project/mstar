@@ -189,7 +189,7 @@ def test_on_frames_hears_of_each_kept_frame_and_can_stop_the_decode(tmp_path):
 def test_duplicate_video_indices_charge_full_frame_count(tmp_path, monkeypatch):
     """Repeated indices decode each unique frame once, but on_frames charges
     the full output frame count (including duplicates) before allocating."""
-    from mstar.model.media_limits import MIN_FRAME_PIXELS, VideoBudget
+    from mstar.model.media_limits import MIN_FRAME_BYTES, VideoBudget
 
     path = _clip(tmp_path / "a.mp4")
     told = []
@@ -197,8 +197,8 @@ def test_duplicate_video_indices_charge_full_frame_count(tmp_path, monkeypatch):
     assert out.data.shape == (3, 3, 48, 64)
     assert told == [(48, 64, 2), (48, 64, 1)]
     assert sum(count for _, _, count in told) == 3
-    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(MIN_FRAME_PIXELS * 2))
-    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(MIN_FRAME_BYTES * 2))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         media_io.decode_video(path, indices=[0, 0, 1], on_frames=VideoBudget().add)
 
 

@@ -61,7 +61,7 @@ def read_video_media_io(ele: dict) -> tuple[torch.Tensor, dict, float]:
         picked["sample_fps"] = nframes / max(total, 1e-6) * fps
         return indices.tolist()
 
-    video = sample_video(path, choose, on_frames=VideoBudget().add).data
+    video = sample_video(path, choose, on_frames=VideoBudget(bytes_per_pixel=15).add).data
     metadata = dict(
         fps=picked["fps"],
         frames_indices=picked["indices"],
@@ -130,7 +130,8 @@ def read_video_whole_budgeted(ele: dict) -> tuple[torch.Tensor, dict, float]:
     if path.startswith("file://"):
         path = path[len("file://"):]
     start, end = ele.get("video_start", 0.0), ele.get("video_end")
-    budget = VideoBudget()
+    # The frame list overlaps the uint8 stack. After return, fetch_video holds uint8 and float32 RGB.
+    budget = VideoBudget(bytes_per_pixel=15)
     frames = []
     with av.open(path) as container:
         stream = container.streams.video[0]

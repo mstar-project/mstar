@@ -1289,7 +1289,7 @@ class Cosmos3Model(Model):
             logger.warning("torchcodec video decode failed (%s); retrying with PyAV.", reason)
             try:
                 with decoding_upload(filepath, "the video", ffmpeg="video"):
-                    frames = decode_video_pyav(filepath, device=device, on_frames=VideoBudget().add)
+                    frames = decode_video_pyav(filepath, device=device, on_frames=VideoBudget(bytes_per_pixel=15).add)
             except ImportError:
                 raise exc from None
             return TensorAndMetadata(data=frames.data.float().div_(255.0), metadata=frames.metadata)

@@ -53,7 +53,7 @@ The data worker validates these limits on startup. They apply across all files i
 | Variable | Default | Meaning |
 |----|----|----|
 | `MSTAR_MAX_IMAGE_PIXELS` | `89478485` | Total decoded pixels allowed across the request’s images. Checked from file headers before decode. |
-| `MSTAR_MAX_VIDEO_PIXELS` | `1073741824` | Total decoded pixels allowed across video frames. Each decoded frame counts at least 64 × 64 pixels. Effective duration depends on frame sampling and resolution. |
+| `MSTAR_MAX_VIDEO_BYTES` | `3221225472` | Byte limit for decoded video frames across a request (3 GiB). Each frame counts at least 12 KiB. Qwen3.5 counts 3 bytes per pixel for uint8 RGB. V-JEPA 2 reserves 6 because PyAV keeps the frames while stacking them. The base loader, Cosmos3 and Qwen3-Omni count 15 for uint8 RGB and a float32 copy. |
 | `MSTAR_MAX_MEDIA_FILES` | `16` | Total image, video and audio attachments allowed per request. A model can impose a smaller limit. |
 | `MSTAR_MAX_AUDIO_SECONDS` | `3600` | Maximum total decoded audio duration per request, checked before and during decoding. |
 
