@@ -9,6 +9,8 @@ import pytest
 def _wav_decoder() -> str | None:
     if importlib.util.find_spec("soundfile") is not None:
         return "soundfile"
+    if importlib.util.find_spec("av") is not None:
+        return "av"
     try:
         import torchcodec.decoders  # noqa: F401
     except Exception:  # noqa: BLE001  not installed, or no FFmpeg libraries for it, which it reports as a RuntimeError
@@ -16,6 +18,6 @@ def _wav_decoder() -> str | None:
     return "torchcodec"
 
 
-# what a loader that tries soundfile and then torchcodec reads a WAV with here, if anything
+# what a loader that tries soundfile, PyAV, or torchcodec reads a WAV with here, if anything
 WAV_DECODER = _wav_decoder()
-requires_wav_decoder = pytest.mark.skipif(WAV_DECODER is None, reason="needs soundfile or torchcodec")
+requires_wav_decoder = pytest.mark.skipif(WAV_DECODER is None, reason="needs soundfile, av, or torchcodec")

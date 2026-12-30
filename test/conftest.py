@@ -20,8 +20,10 @@ import pytest
 def check_rust_extension_fresh(rust_dir: Path | None = None) -> None:
     """Fail fast at pytest startup if an installed ``mstar_rust`` was built from
     other sources than this checkout's ``rust/`` (instead of failing hundreds of
-    unrelated tests mid-run). No-op when ``mstar_rust`` is absent or outside a
-    checkout."""
+    unrelated tests mid-run). No-op when ``mstar_rust`` is absent, outside a
+    checkout, or when ``MSTAR_ALLOW_STALE_RUST=1`` is set."""
+    if os.environ.get("MSTAR_ALLOW_STALE_RUST") == "1":
+        return
     if importlib.util.find_spec("mstar_rust") is None:
         return
     try:
@@ -30,8 +32,10 @@ def check_rust_extension_fresh(rust_dir: Path | None = None) -> None:
         return
     try:
         require_rust_extension(CHECKOUT_RUST if rust_dir is None else rust_dir)
-    except ImportError as exc:
-        raise pytest.UsageError(str(exc)) from exc
+    except (ImportError, OSError) as exc:
+        raise pytest.UsageError(
+            f"{exc} (set MSTAR_ALLOW_STALE_RUST=1 to run non-Rust tests without rebuilding)"
+        ) from exc
 
 
 def apply_rocm_env_defaults() -> None:
