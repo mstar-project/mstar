@@ -321,6 +321,7 @@ class PendingRequest:
     chunks: list[ResultChunk] = field(default_factory=list)
     output_chunk_counts: dict[str, int] = field(default_factory=dict)
     output_totals: dict[str, OutputInfo] = field(default_factory=dict)
+    received_audio: bool = False
     error: Any | None = None
     error_status: int = 500
     # The client streams the client may still append to, and when it last
@@ -1182,10 +1183,17 @@ class APIServer:
                         "delivered within %.0fs; failing the request",
                         rid, self._recently_completed_ttl,
                     )
-                    if req.error is None:
-                        req.error = (
-                            "result delivery timed out; response is incomplete"
-                        )
+                if req.error is None:
+                    # An empty count map waits for the TTL. Missing reported
+                    # outputs still indicate a delivery timeout.
+                    if (
+                        set(req.output_modalities) == {"audio"} and not req.received_audio
+                        and (drained or not req.output_chunk_counts)
+                    ):
+                        req.error = "model produced no audio"
+                        req.error_status = 500
+                    elif lost_outputs:
+                        req.error = "result delivery timed out; response is incomplete"
                         req.error_status = 500
                 req.event.set()
                 req.notify()
@@ -1413,13 +1421,17 @@ class APIServer:
                                 "finished; dropping it", rid,
                             )
                             continue
+                        if result_chunk.read_time is not None:
+                            req.profile.timing.last_output_read_time = result_chunk.read_time
+                        req.profile.timing.output_postprocess_s += result_chunk.postprocess_s
+                        if result_chunk.modality == "audio":
+                            if not result_chunk.data:
+                                continue
+                            req.received_audio = True
                         now = time.perf_counter()
                         if req.profile.timing.first_chunk_time is None:
                             req.profile.timing.first_chunk_time = now
                         req.profile.timing.last_chunk_time = now
-                        if result_chunk.read_time is not None:
-                            req.profile.timing.last_output_read_time = result_chunk.read_time
-                        req.profile.timing.output_postprocess_s += result_chunk.postprocess_s
                         req.completion_tokens += result_chunk.num_tokens
                         req.stopped |= result_chunk.stopped
                         if metrics is not None and result_chunk.modality != "error":

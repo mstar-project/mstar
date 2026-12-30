@@ -21,7 +21,7 @@ import pytest
 from api_server_helpers import StandInSocket, make_test_api_server
 
 from mstar.api_server import entrypoint
-from mstar.api_server.data_worker import PreprocessWorkerThread, ResultQueue
+from mstar.api_server.data_worker import PreprocessWorker, PreprocessWorkerThread, ResultQueue
 from mstar.api_server.entrypoint import PendingRequest
 from mstar.api_server.errors import APIError
 from mstar.api_server.request_types import PreprocessInput, ResultChunk, ResultTensors
@@ -765,12 +765,133 @@ def _deliver_result_chunks(server, *chunks):
         return []
 
     server.communicator = StandInSocket(stop_after_this_pass)
-    server.preprocess_worker = SimpleNamespace(
-        get_profile_updates=lambda: [], get_result_chunks=lambda: chunks,
-        abort_request=lambda rid: None, results_wakeup=EventWakeup(),
-    )
+    if server.preprocess_worker is None:
+        server.preprocess_worker = _StubPreprocessWorker()
+    server.preprocess_worker.get_profile_updates = lambda: []
+    server.preprocess_worker.get_result_chunks = lambda: chunks
     server.running = True
     server._process_messages()
+
+
+def _output_request(modalities, streaming=False):
+    server = _api_server_stub(_StubPreprocessWorker())
+    req = PendingRequest(
+        streaming=streaming, input_modalities=["text"], output_modalities=modalities,
+        profile=RequestProfile(rid="r"),
+    )
+    _register(server, "r", req)
+    return server, req
+
+
+@pytest.mark.parametrize(("frames", "counts"), [
+    ([], {}),
+    ([], {"out": 0}),
+    ([b""], {"out": 1}),
+    ([b"", b""], {"out": 2}),
+])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_audio_only_without_audio_fails_before_the_response_opens(frames, counts, streaming):
+    server, req = _output_request(["audio"], streaming)
+    # The data worker counts every registered output, including empty frames.
+    worker = PreprocessWorker.__new__(PreprocessWorker)
+    worker.received_chunk_counts = {"r": {"out": len(frames)}}
+    server.preprocess_worker.received_final_chunks = worker.received_final_chunks
+    req.output_chunk_counts = counts
+    server.recently_completed["r"] = time.time()
+    _deliver_result_chunks(server, *(ResultChunk("r", "audio", data) for data in frames))
+    if not counts:
+        # No reported outputs: keep the late-result window before failing.
+        assert not req.event.is_set()
+        server.recently_completed["r"] -= server._recently_completed_ttl
+        server._prune_recently_completed()
+
+    assert req.event.is_set()
+    assert server.preprocess_worker.drained_flags == [bool(counts)]
+    assert req.chunks == []
+    assert not req.received_audio
+    assert req.error_status == 500 and "no audio" in req.error
+    with pytest.raises(APIError) as failed:
+        asyncio.run(server.open_result_stream("r") if streaming else server.collect_results("r"))
+    assert failed.value.status_code == 500 and failed.value.detail == req.error
+
+
+def test_undelivered_audio_times_out_after_ttl():
+    server, req = _output_request(["audio"])
+    req.output_chunk_counts = {"audio": 1}
+    server.preprocess_worker.pending = True
+    server.preprocess_worker.final = False
+    server.recently_completed["r"] = time.time() - server._recently_completed_ttl
+
+    server._prune_recently_completed()
+
+    assert req.event.is_set()
+    assert req.error_status == 500 and "result delivery timed out" in req.error
+
+
+def test_duplicate_audio_modalities_still_require_audio():
+    server, req = _output_request(["audio", "audio"])
+    server.recently_completed["r"] = time.time()
+
+    server._prune_recently_completed()
+
+    assert req.event.is_set()
+    assert (req.error_status, req.error) == (500, "model produced no audio")
+
+
+@pytest.mark.parametrize("frames", [[b"", b"pcm"], [b"pcm", b""]])
+def test_audio_only_drops_empty_frames(frames):
+    server, req = _output_request(["audio"])
+    server.recently_completed["r"] = time.time()
+    _deliver_result_chunks(server, *(ResultChunk("r", "audio", data) for data in frames))
+    assert req.event.is_set() and req.received_audio and req.error is None
+    assert [c.data for c in asyncio.run(server.collect_results("r"))] == [b"pcm"]
+
+
+@pytest.mark.parametrize("frames", [[b""], [b"", b"pcm"], [b"pcm", b""]])
+def test_speech_bridge_relays_audio_or_one_error_after_the_sink_drains(frames):
+    from mstar.api_server.rust_frontend import RustFrontendBridge
+
+    server, req = _output_request(["audio"], streaming=True)
+    sent = []
+    bridge = RustFrontendBridge.__new__(RustFrontendBridge)
+    bridge._send = sent.append
+    bridge._keys = {1: "r"}
+
+    async def run():
+        bridge.loop = asyncio.get_running_loop()
+        server.relay_chunks_to("r", bridge, 1)
+        _deliver_result_chunks(server, *(ResultChunk("r", "audio", data) for data in frames))
+        await asyncio.sleep(0)  # Let the sink take the audio before completion.
+        assert req.chunks == []
+        server.recently_completed["r"] = time.time()
+        server._prune_recently_completed()
+        await bridge._relay("r", 1, server.iter_result_chunks("r"))
+
+    asyncio.run(run())
+    result, done = sent
+    assert done["t"] == "done"
+    if b"pcm" in frames:
+        assert result["t"] == "chunks" and result["payloads"] == [b"pcm"]
+    else:
+        assert result["t"] == "chunk" and result["modality"] == "error"
+        assert result["metadata"]["status"] == 500 and b"no audio" in result["data"]
+
+
+@pytest.mark.parametrize("modalities", [["text"], ["text", "audio"]])
+def test_text_result_does_not_require_audio(modalities):
+    server, req = _output_request(modalities)
+    server.recently_completed["r"] = time.time()
+    _deliver_result_chunks(server, ResultChunk("r", "text", b"hello"))
+    assert req.event.is_set() and req.error is None
+    assert [c.data for c in asyncio.run(server.collect_results("r"))] == [b"hello"]
+
+
+def test_missing_audio_preserves_an_existing_failure():
+    server, req = _output_request(["audio"])
+    req.error, req.error_status = "invalid input", 400
+    server.recently_completed["r"] = time.time()
+    server._prune_recently_completed()
+    assert (req.error, req.error_status) == ("invalid input", 400)
 
 
 @pytest.mark.parametrize("streaming", [True, False])
@@ -788,7 +909,7 @@ def test_output_totals_survive_draining_and_native_collection(monkeypatch, strea
         stream = server.iter_result_chunk_batches("profile") if streaming else None
         delivered = []
         for batch in (
-            [("text", b"a"), ("audio", b"1234")],
+            [("text", b"a"), ("audio", b""), ("audio", b"1234")],
             [("text", b"bc")],
         ):
             _deliver_result_chunks(server, *[
