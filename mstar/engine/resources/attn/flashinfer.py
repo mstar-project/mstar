@@ -135,9 +135,9 @@ class FlashInferManager(PlacedAttention):
         self._block_queries = block_queries
         page_dtype = kv_config.dtype or node_dtype or dtype
         kv_config.select_draft_layout(device, page_dtype)
-        # trtllm-gen's kernel takes pages of a power of two that keep keys and values apart
+        # trtllm-gen's kernel takes bf16 pages of a power of two that keep keys and values apart
         self._decode_fmha = (
-            decode_fmha and dtype == torch.bfloat16 and sliding_window is None
+            decode_fmha and dtype == page_dtype == torch.bfloat16 and sliding_window is None
             and self._group.page_size.bit_count() == 1 and kv_config.layout is KVLayout.NHD
             and fmha_decode_applies(device)
         )
