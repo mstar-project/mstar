@@ -138,7 +138,9 @@ def _rank(
             get_sharding_config=lambda rid: SimpleNamespace(groups=[group]),
             remove_request=lambda rid: None,
         ),
-        engine_manager=SimpleNamespace(warmup_all=lambda: None, remove_request=_tear_down),
+        engine_manager=SimpleNamespace(
+            warmup_all=lambda: None, boot_memory=lambda: None, remove_request=_tear_down,
+        ),
         communicator=SimpleNamespace(send=_send, wait_for_work=lambda timeout: None),
         request_state=request_state, tensor_manager=tensor_manager,
         streams=StreamBufferManager(request_state, tensor_manager, []),
@@ -205,7 +207,7 @@ def _rank(
         return None
 
     w.pipeline._report_failures = _nothing
-    for name in ("_init_engine_thread", "_set_in_flight", "clear_in_flight", "postprocess"):
+    for name in ("_init_engine_thread", "_set_in_flight", "clear_in_flight", "copy_to_host", "postprocess"):
         setattr(w.executor, name, _nothing)
     for name in ("thread_outputs", "settle"):
         setattr(w.speculator, name, _nothing)

@@ -138,6 +138,21 @@ def _kv_scatter_kernel(
     tl.store(v_cache_ptr + dst, v.to(v_cache_ptr.dtype.element_ty), mask=mask)
 
 
+# one compiled kernel for every first slot, so `KVManager.clear_grants` compiles it before a request is served
+@triton.jit(do_not_specialize=["first_slot"])
+def _kv_clear_kernel(
+    page_ptr, first_slot, stride_layer, stride_plane, stride_slot,
+    WORDS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    # one program a layer, slot and plane (keys, then values), in words of the pointer's type
+    layer = tl.program_id(0).to(tl.int64)
+    slot = (first_slot + tl.program_id(1)).to(tl.int64)
+    plane = tl.program_id(2).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    dst = layer * stride_layer + plane * stride_plane + slot * stride_slot + offs
+    tl.store(page_ptr + dst, tl.zeros([BLOCK], dtype=page_ptr.dtype.element_ty), mask=offs < WORDS)
+
+
 @torch.compiler.disable
 def _kv_scatter_mla_eager(
     cache: torch.Tensor, layer_idx: int,
@@ -289,11 +304,20 @@ class KVCache:
             _KV_WRITES[type(format)](format, layer) for layer in range(cfg.num_layers)
         ] if cfg.layout is not KVLayout.MLA else []
         self.placement = placement
-        slots = self.page_slots
-        # layer -> its view; set only when the pool has groups of two page sizes
-        self._layers: list[torch.Tensor] | None = None
+        # each layer's view of its pages. State handles keep these tensors, so `allocate` moves their storage and
+        # not the tensors.
+        self._layers: list[torch.Tensor] = []
+        self.allocate(device)
+
+    def allocate(self, device: torch.device) -> None:
+        """Take the storage of ``config``'s pages, zeroed, in place of any this cache holds."""
+        cfg, slots = self.config, self.page_slots
+        self.tensor = self.aux = None
+        for view in self._layers:
+            view.data = view.new_empty(0)
+        layers = None
         if len(cfg.groups) > 1:
-            self._allocate_groups(cfg, device, self.format.stored_dtype)
+            layers = self._allocate_groups(cfg, device, self.format.stored_dtype)
         elif cfg.layout in (KVLayout.NHD, KVLayout.INTERLEAVED):
             self.tensor = torch.zeros(
                 cfg.num_layers, cfg.max_num_pages, *_kv_page(cfg.layout, slots, cfg.num_kv_heads, cfg.head_dim),
@@ -311,6 +335,10 @@ class KVCache:
             raise NotImplementedError(
                 f"KV layout {cfg.layout} is not recognized."
             )
+        layers = layers or self.tensor.unbind(0)
+        self._layers = self._layers or [layer.data for layer in layers]
+        for view, layer in zip(self._layers, layers, strict=True):
+            view.data = layer
         # per-token planes on the same pages: [layer, page, token, width] each
         if cfg.aux_planes:
             self._check_ungrouped("aux_planes")
@@ -327,8 +355,8 @@ class KVCache:
             for name, planes in cfg.aux_planes.items()
         }
 
-    def _allocate_groups(self, cfg: PagedKVConfig, device: torch.device, dtype) -> None:
-        """One buffer of ``num_units`` equal pages, each holding one page of a group's layers
+    def _allocate_groups(self, cfg: PagedKVConfig, device: torch.device, dtype) -> list[torch.Tensor]:
+        """Each layer's view of one buffer of ``num_units`` equal pages, each holding one page of a group's layers
         (`PagedKVConfig.groups`). Each group sees it layer-major (``[layers, pages, ...]``, a
         layer's page as `_kv_page` lays it out), so a layer's view is a page-strided tensor the
         kernels take as they take any other, and ``tensor`` is ``[1, pages, page_bytes]``, so a
@@ -342,16 +370,17 @@ class KVCache:
             raise ValueError(f"a KV page of {unit} elements is past the kernels' 32-bit page stride")
         buf = torch.zeros(cfg.num_units, unit, dtype=dtype, device=device)
         self.tensor = buf.unsqueeze(0)
-        self._layers = [None] * cfg.num_layers
+        layers = [None] * cfg.num_layers
         for g, group in enumerate(cfg.groups):
             slots = self.page_slots if g == 0 else group.page_size
             view = buf.view(cfg.num_units, len(group.layers), *_kv_page(cfg.layout, slots, heads, dim)).transpose(0, 1)
             for j, layer in enumerate(group.layers):
-                self._layers[layer] = view[j]
+                layers[layer] = view[j]
+        return layers
 
     def _check_ungrouped(self, what: str) -> None:
         # these index ``tensor`` by layer and token, which a page of two groups doesn't have
-        if self._layers is not None:
+        if len(self.config.groups) > 1:
             raise NotImplementedError(f"{what} is not implemented for a cache with full and sliding layers")
 
     @property
@@ -428,9 +457,7 @@ class KVCache:
         head_dim]. INTERLEAVED: [max_num_pages, page_size, num_kv_heads, 2,
         head_dim]. MLA: [max_num_pages, page_size, latent_dim]. A kernel
         takes the keys and values as `kv_planes` of it."""
-        if self._layers is not None:
-            return self._layers[layer_idx]
-        return self.tensor[layer_idx]
+        return self._layers[layer_idx]
 
     def aux_view(self, name: str, layer_idx: int) -> torch.Tensor:
         """One layer of the aux planes ``name``: [max_num_pages, page_size, width]."""
@@ -516,6 +543,36 @@ class KVCache:
             self.tensor[:, dst_page, :end] = self.tensor[:, src_page, :end]
         for t in self.aux.values():
             t[:, dst_page, :end] = t[:, src_page, :end]
+
+    def clear_slots(self, page: int, start: int = 0) -> None:
+        """Zero tokens [start, page_size) of one of the first group's pages, every layer it holds (both K and V).
+        Queued on the current stream, with nothing for the host to wait on. NHD pages only."""
+        assert self.layout is KVLayout.NHD, f"clear_slots takes NHD pages, not {self.layout.value}"
+        layers = self.config.groups[0].layers
+        first = self.layer_view(layers[0])
+        # the kernel checks neither, and would zero another page's slots
+        if not 0 <= page < first.shape[0] or not 0 <= start <= self.page_slots:
+            raise ValueError(
+                f"clear_slots: page {page} from slot {start} is outside {first.shape[0]} pages of "
+                f"{self.page_slots} slots"
+            )
+        if start == self.page_slots:
+            return
+        if not self.tensor.is_cuda:
+            for layer in layers:
+                self.layer_view(layer)[page, :, start:] = 0
+            return
+        # One launch. torch's fill would make about one a layer, since a pool's offsets pass 32 bits.
+        layer_bytes = self.layer_view(layers[1]).data_ptr() - first.data_ptr() if len(layers) > 1 else 0
+        # a slot's heads are one run, and every stride is a multiple of it: 8 bytes a word where they divide it
+        words = first.view(*first.shape[:3], -1)
+        if words.shape[3] * words.element_size() % 8 == 0:
+            words = words.view(torch.int64)
+        size = words.shape[3]
+        _kv_clear_kernel[(len(layers), self.page_slots - start, 2)](
+            words[page], start, layer_bytes // words.element_size(), words.stride(1), words.stride(2),
+            WORDS=size, BLOCK=triton.next_power_of_2(size), num_warps=4,
+        )
 
     def chunk_view(
         self, layer_idx: int, page_idx: int,

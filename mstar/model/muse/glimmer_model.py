@@ -56,7 +56,6 @@ from mstar.model.muse.processing import (
     load_tokenizer,
     preprocess_image,
 )
-from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 
@@ -133,10 +132,6 @@ class MuseGlimmerModel(MultimodalDecoderModel):
     # -----------------------------------------------------------------------
     # Resources
     # -----------------------------------------------------------------------
-
-    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
-        # not yet dropped: no drop and rebuild has run through its sliding-window KV pool
-        return {}
 
     def get_node_precision(self, node_name: str) -> NodePrecision:
         """bf16 under bf16 autocast, as the model has served; the vision

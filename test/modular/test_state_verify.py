@@ -31,6 +31,7 @@ from test_kv_prefix_lease import NODE, PAGE_SIZE
 from test_resident_delta import _admits, _ingest, _pool_rank, _rebuilds_none
 from test_state_declaration_checks import _StubModel
 
+from mstar import platforms
 from mstar.engine.resources import Residency, Segment, StepContext
 from mstar.engine.resources.attn.config import AttentionConfig
 from mstar.engine.resources.base import EngineResourceInfo
@@ -706,12 +707,45 @@ def test_a_captured_step_numbers_its_table_on_replay_only():
     assert [count.delta() for *_, count in kv.deferred] == [-1, -2], "a replay's counts are what its graph copied"
 
 
+@pytest.mark.parametrize("platform, in_graph", [
+    (platforms.CudaPlatform(), True), (platforms.RocmPlatform(), False),
+], ids=["cuda", "rocm"])
+def test_a_captured_step_s_count_event_is_recorded_where_the_platform_allows(monkeypatch, platform, in_graph):
+    """HIP refuses an external event inside a graph, and a model that verifies would fail at its first capture. So on
+    ROCm each replay's commit records the event, behind the graph's copy of the counts."""
+    capturing = False
+    monkeypatch.setattr(platforms, "resolve_platform", lambda: platform)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    kv, log = _StubKV(), []
+    h = _handle(kv=kv)
+    lease = SlotLease(slot=0, bucket=BucketKey("decode", 2, 2 * SPAN))
+    step = _step(h, ctx=_ctx(lease=lease, capture=True))
+    h.begin_step(step)
+    h.verify._table.landed = _StubEvent(log)
+    k = torch.randn(2 * SPAN, HEADS, DIM)
+    capturing = True
+    for layer in range(LAYERS):
+        h.add(layer, k=k, v=k)
+    settle(h, torch.tensor([3, 2]))
+    capturing = False
+    h.check_step(step)
+    h.commit_step(step)
+    h.end_step(step)
+    assert log == (["record"] if in_graph else []), "the capture holds the event on CUDA alone"
+    for _ in range(2):
+        log.clear()
+        _verify(h, [], _step(h, ctx=_ctx(lease=lease)))
+        assert [count.delta() for *_, count in kv.deferred[-2:]] == [-1, -2]
+        assert log == ([] if in_graph else ["record"]) + ["synchronize"], "a read waits for this replay's own copy"
+
+
 @requires_cuda
 def test_a_replay_s_counts_are_read_after_its_own_copy_lands():
-    """A replay records the count event inside its graph, and the host numbers the table before the launch. A read
-    that got ahead of the replay's copy would pass the number check and take the counts the table held from the
-    replay before. So each replay here settles counts that differ from the table's last, behind enough work that the
-    copy has not landed when the launch returns."""
+    """A replay records the count event inside its graph (on ROCm, its commit does), and the host numbers the table
+    before the launch. A read that got ahead of the replay's copy would pass the number check and take the counts the
+    table held from the replay before. So each replay here settles counts that differ from the table's last, behind
+    enough work that the copy has not landed when the launch returns."""
     kv = _StubKV()
     kv.pages = kv.pages.cuda()
     h = _handle(kv=kv)
@@ -1397,7 +1431,7 @@ def test_holes_move_flashinfer_mla_by_at_most_one_bf16_ulp():
     moves about half the outputs by one bf16 ulp of their row's largest value, as a second
     request in the batch (another split) does too."""
     from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAWrapper
-    from mstar.engine.resources.attn.workspace import WorkspacePool
+    from mstar.engine.resources.attn.workspace import Workspace
 
     torch.manual_seed(0)
     dev = torch.device("cuda", 0)
@@ -1417,10 +1451,8 @@ def test_holes_move_flashinfer_mla_by_at_most_one_bf16_ulp():
         pages = -(-n // page)
         cache = torch.zeros(pages, page, latent + rope, device=dev, dtype=torch.bfloat16)
         cache.view(-1, latent + rope)[:n] = torch.cat([ckv, kpe], -1)[rows]
-        # main's wrappers take a pool's Workspace (#1142), not a raw buffer
-        workspace = WorkspacePool(torch.device(dev), size_mb=128).get("main")
         wrapper = FlashInferMLAWrapper(
-            workspace, num_qo_heads=heads, kv_lora_rank=latent, qk_rope_head_dim=rope,
+            Workspace.for_device(dev, "test"), num_qo_heads=heads, kv_lora_rank=latent, qk_rope_head_dim=rope,
             page_size=page, sm_scale=192 ** -0.5, device=dev)
         assert not wrapper.fallback
         wrapper.plan(

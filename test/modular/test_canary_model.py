@@ -94,6 +94,7 @@ def test_process_prompt_and_its_limits(snapshot):
     out = model.process_prompt(None, ["audio"], ["text"], tensors={"audio_inputs": [torch.zeros(16_000)]},
                                language="de", target_language="en")
     assert out.new_input_tensors["audio"][0].shape == (16_000,)
+    assert out.new_input_tensors["audio_inputs"] == [], "the samples share the upload's memory"
     assert out.new_input_tensors["text_inputs"][0].tolist() == model.config.prompt_ids("de", "en")
     # the decoder writes the prompt, then a slot per step; the context is the clip's encoder frames
     layout = out.metadata["state_layout"]

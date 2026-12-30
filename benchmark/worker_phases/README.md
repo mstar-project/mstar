@@ -59,7 +59,7 @@ The names say neither which thread a phase runs on nor whether it is work.
 
 | phase | thread | what it is |
 | --- | --- | --- |
-| `worker.postprocess.event_sync` | main | **The only real GPU wait.** Blocks on the step's completion event |
+| `worker.postprocess.event_sync` | main | **The only real GPU wait.** Blocks on the step's completion event, and copies cached pages to the host meanwhile |
 | `await_gpu` | main | Waits for the GPU *thread's* host work (`prepare_inputs` plus kernel launch). Not GPU execution |
 | `worker.gpu_thread.exec` | GPU | CPU time spent enqueuing kernels, not GPU time |
 | `worker.gpu_thread.prepare_inputs` | GPU | Host work, but it absorbs any host sync inside a submodule's `prepare_inputs` |

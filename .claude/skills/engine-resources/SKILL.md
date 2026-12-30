@@ -48,6 +48,8 @@ A walk a submodule names in `resident_walks` runs its captured steps off per-req
 
 KV pages and recurrent (GDN/Mamba) state slots are two forms of the same per-request state. A lifecycle feature added to one usually needs its analogue in the other. Forking for a request that branches, offload/reload, what a partially-run (chunked) step leaves behind: when you change one, check the others. Recurrent forking was initially missed when KV forking learned chunked-prefill semantics.
 
+**A pool can be reopened once, between sizing and capture** (`max_num_pages: auto`, `Resource.grow`). What a resource builds over a pool before that has to follow it: keep the tensor objects and move their storage (`KVCache.allocate`), and read the page count where it is used rather than keeping it.
+
 ## Capture buckets
 
 - Batch buckets are geometric (`DEFAULT_CAPTURE_BATCH_SIZES` in `accelerator_graph_config.py`: 1, 2, 4, …, 64), so a replay usually runs wider than the live batch.
@@ -62,7 +64,7 @@ KV pages and recurrent (GDN/Mamba) state slots are two forms of the same per-req
 ## Attention backends
 
 - **Attention over several short key ranges tiles them as one sequence** (key to range by index math) and selects the pointer before loading: per-range tile loops and a masked load per source each cost about a quarter of the kernel on the token2wav DiT.
-- **A wrapper over FlashInfer plans through its `Workspace`** (`attn/workspace.py`), not on the FlashInfer wrapper directly. A plan's float workspace need scales with the bucket's rows and heads and the GPU's SM count, and it can only grow before capture: a graph records the address. A `Workspace` grows at the first plan that overflows it, up to `Resource.seal_capture_buffers`, which the engine calls once every bucket is sized.
+- **A wrapper over FlashInfer plans through its resource's `Workspace`** (`attn/workspace.py`), not on the FlashInfer wrapper directly. A workspace starts with room for any eager plan (`eager_bytes`), so serving never grows it: an allocation that fails on one TP rank alone hangs the group. A captured plan can need more, with its bucket's rows and heads, so boot plans every bucket, growing the workspace as it goes, and then calls `Resource.seal_capture_buffers`, since a graph records the address. A new kernel whose plan doesn't report its scratch has to fit in `eager_bytes`, or its wrapper calls `Workspace.reserve` before the first run.
 - **Verify a kernel swap numerically, not just that it runs.** FlashInfer at head_dim 72 runs and returns wrong values (see `check_flashinfer_head_dim` in `attn/wrappers.py`).
 - **FlashInfer accepts `(k_cache, v_cache)` as a tuple of 4-D tensors**, not only the paired 5-D layout. With the paired layout it calls `.unbind(dim=1)` on every attention call (`flashinfer/utils.py::_unpack_paged_kv_cache`) and hands the kernel strided views. A split K/V layout avoids that.
 - **FlashAttention's causal mask is bottom-right aligned** (the new queries are the last positions); `F.scaled_dot_product_attention(is_causal=True)` is top-left aligned. They disagree whenever `q_len != kv_len`, so build the mask explicitly in a reference or you will "find" an FA bug that isn't there.

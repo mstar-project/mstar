@@ -13,10 +13,8 @@ through ``Conductor.__init__`` (workers and sockets stubbed, no weights) so
 none of them trips the new checks, and checks that each config's KV pools
 hold its cap at full length.
 """
-import importlib.util
 import json
 import logging
-import sys
 import types
 import urllib.error
 from pathlib import Path
@@ -656,9 +654,11 @@ def _chatterbox(name, model_kwargs, tmp_path, monkeypatch):
 
 
 def _command_a_plus(name, model_kwargs, tmp_path, monkeypatch):
-    # The tiny test config stands in for the pinned checkpoint metadata; the graph doesn't depend on its sizes.
+    # Keep the fixture's head dimension while allowing the shipped eight-way TP split.
     fixture = ROOT / "mstar/model/command_a_plus/tests/fixtures/tiny_config.json"
-    (tmp_path / "config.json").write_text(fixture.read_text())
+    config = json.loads(fixture.read_text())
+    config["text_config"].update(num_attention_heads=8, hidden_size=64)
+    (tmp_path / "config.json").write_text(json.dumps(config))
     return _constructed(name, model_kwargs, checkpoint_dir=str(tmp_path), max_seq_len=64)
 
 
@@ -903,10 +903,6 @@ def _ripple(name, model_kwargs, tmp_path, monkeypatch):
 
 
 def _qwen3_omni(name, model_kwargs, tmp_path, monkeypatch):
-    # The talker imports flashinfer at module level; none of it runs here.
-    if importlib.util.find_spec("flashinfer") is None:
-        monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
-        _STUBBED_IMPORTS.append(set(sys.modules))
     from mstar.model.qwen3_omni.config import Qwen3OmniModelConfig
     from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel
     return _bare(Qwen3OmniModel, config=Qwen3OmniModelConfig())
@@ -969,7 +965,7 @@ def _voxcpm2(name, model_kwargs, tmp_path, monkeypatch):
     from mstar.model.voxcpm2.config import VoxCPM2Config
     monkeypatch.setattr(voxcpm2_model, "_resolve_metadata", lambda repo_id, cache_dir: str(tmp_path))
     monkeypatch.setattr(VoxCPM2Config, "from_pretrained", classmethod(lambda cls, path: cls()))
-    monkeypatch.setattr(transformers.LlamaTokenizerFast, "from_pretrained",
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",
                         classmethod(lambda cls, path: types.SimpleNamespace(get_vocab=dict)))
     return _constructed(name, model_kwargs)
 
@@ -1093,20 +1089,7 @@ _FACTORIES = {
     # VJepa2Model, VJepa2ACModel, Wan22Model, WaypointModel
 }
 
-_STUBBED_IMPORTS: list[set[str]] = []
-
 SHIPPED_CONFIGS = sorted((ROOT / "configs").glob("*.yaml"))
-
-
-@pytest.fixture
-def _drop_stubbed_imports():
-    """Modules imported against the flashinfer stub must not outlive it."""
-    yield
-    while _STUBBED_IMPORTS:
-        before = _STUBBED_IMPORTS.pop()
-        for mod in set(sys.modules) - before:
-            if mod.startswith("mstar.model.qwen3_omni"):
-                del sys.modules[mod]
 
 
 def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeypatch):
@@ -1147,7 +1130,7 @@ def _shipped_model(config_path: Path, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
-def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch, _drop_stubbed_imports):
+def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch):
     _, model = _shipped_model(config_path, tmp_path, monkeypatch)
     conductor = _start_conductor(model, str(config_path), tmp_path, monkeypatch)
     assert conductor.worker_graphs
@@ -1169,7 +1152,7 @@ def test_oversubscribed_names_shipped_configs():
 
 
 @pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
-def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monkeypatch, caplog, _drop_stubbed_imports):
+def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monkeypatch, caplog):
     """Startup passes a pool that holds one request at full length where admission reserves each request's footprint,
     so a pool shrunk by accident would still start, with requests waiting at admission. Every shipped config's pools
     hold its cap at full length, then, unless `OVERSUBSCRIBED` names it with why."""
@@ -1183,15 +1166,37 @@ def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monk
         assert not waits, f"{waits[0] if waits else ''}; size the pool for the cap, or add the config to OVERSUBSCRIBED"
 
 
+CAPPED_CONFIGS = [path for path in SHIPPED_CONFIGS if yaml.safe_load(path.read_text()).get("max_concurrent_requests")]
+
+
+@pytest.mark.parametrize("config_path", CAPPED_CONFIGS, ids=lambda p: p.name)
+def test_shipped_slot_pools_hold_the_cap_and_no_more(config_path, tmp_path, monkeypatch):
+    """A pool with fewer slots than the cap makes admitted requests wait, and one with more leaves memory unused."""
+    from mstar.engine.resources.kv.bounded.config import BoundedKVSpec
+    from mstar.engine.resources.kv.config import KVSpec, RingKVConfig
+    from mstar.engine.resources.recurrent.config import RecurrentStateSpec
+    from mstar.model.base import serving_resources
+
+    config, model = _shipped_model(config_path, tmp_path, monkeypatch)
+    holds = {}
+    for spec in serving_resources(model, config):
+        if isinstance(spec, RecurrentStateSpec):
+            holds[spec.resource_key] = spec.config.usable_slots / len(spec.config.labels)
+        elif isinstance(spec, BoundedKVSpec):
+            holds[spec.resource_key] = spec.config.max_slots
+        elif isinstance(spec, KVSpec) and isinstance(spec.config, RingKVConfig):
+            holds[spec.resource_key] = spec.config.num_sessions
+    assert holds == dict.fromkeys(holds, config["max_concurrent_requests"])
+
+
 _INKLING2_CONFIGS = [p.name for p in SHIPPED_CONFIGS if p.name.startswith("inkling2_mini")]
 
 
 @pytest.mark.parametrize("config_name", _INKLING2_CONFIGS)
-def test_inkling2_window_groups_hold_a_prompt_chunk_past_the_window(config_name, tmp_path, monkeypatch,
-                                                                     _drop_stubbed_imports):
+def test_inkling2_window_groups_hold_a_prompt_chunk_past_the_window(config_name, tmp_path, monkeypatch):
     """Inkling 2's sliding visits keep ~1,100 tokens of a 1M-token prompt that fills in chunks: its pools count one
-    chunk past each window (`PagedKVConfig.max_chunk_tokens`), so the shipped pools hold ~6 such prompts, where counting
-    the whole prompt in every window group would hold one."""
+    chunk past each window (`PagedKVConfig.max_chunk_tokens`), so the shipped pools hold one such prompt, where counting
+    the whole prompt in every window group would refuse it."""
     from mstar.model.base import declared_resources
     from mstar.model.inkling2.submodules import LLMSubmodule
 
@@ -1207,7 +1212,7 @@ def test_inkling2_window_groups_hold_a_prompt_chunk_past_the_window(config_name,
 
 
 @pytest.mark.parametrize("config_name", _INKLING2_CONFIGS)
-def test_inkling2_shipped_configs_open_the_prefix_cache(config_name, tmp_path, monkeypatch, _drop_stubbed_imports):
+def test_inkling2_shipped_configs_open_the_prefix_cache(config_name, tmp_path, monkeypatch):
     """Each Inkling 2 deployment serves a shared text prefix from the cache: its KV pools and the SCONV snapshots
     open, and nothing on the node refuses a hit. Without ``sconv.prefix_slots`` the pool keeps no snapshots and every
     cache on the node stays shut, with no error."""
@@ -1227,7 +1232,7 @@ def test_inkling2_shipped_configs_open_the_prefix_cache(config_name, tmp_path, m
 
 @pytest.mark.parametrize("mode,scratch", [("auto", 15), ("synchronous", 7)])
 @pytest.mark.parametrize("spare,budget", [(0, 2), (-1, 2), (0, 1), (-1, 1), (0, 4)])
-def test_inkling2_dspark_full_context(mode, scratch, spare, budget, tmp_path, monkeypatch, _drop_stubbed_imports):
+def test_inkling2_dspark_full_context(mode, scratch, spare, budget, tmp_path, monkeypatch):
     """A drafting request leaves its verify scratch inside the context, 7 tokens, or 15 where a second block may be in
     flight, and one token more is refused. Both pools hold the reply and those writes."""
     from mstar.engine.resources.kv.config import KVReqConfig
@@ -1264,8 +1269,7 @@ def test_inkling2_dspark_full_context(mode, scratch, spare, budget, tmp_path, mo
 
 
 @pytest.mark.parametrize("draft_kv", [{"prefix_cache": False}, {"cpu_offload_pages": 64}], ids=["off", "host_tier"])
-def test_inkling2_dspark_opens_no_cache_where_its_drafter_keeps_none(draft_kv, tmp_path, monkeypatch,
-                                                                    _drop_stubbed_imports):
+def test_inkling2_dspark_opens_no_cache_where_its_drafter_keeps_none(draft_kv, tmp_path, monkeypatch):
     """A hit skips its tokens for every pool the walk writes. Where the drafter's KV keeps no cache, turned off or off
     for its window beside a host tier, the target's would leave the drafter a resend's suffix alone: no cache on the
     node opens."""
@@ -1313,7 +1317,7 @@ def _split_a_values_walks(model, config: dict) -> tuple[dict, str]:
 
 @pytest.mark.parametrize("name", SPLITTABLE_VALUE_CONFIGS)
 def test_a_deployment_that_runs_a_values_walks_on_two_instances_is_refused(
-    name, tmp_path, monkeypatch, _drop_stubbed_imports,
+    name, tmp_path, monkeypatch,
 ):
     config, model = _shipped_model(ROOT / "configs" / name, tmp_path, monkeypatch)
     split, value = _split_a_values_walks(model, config)

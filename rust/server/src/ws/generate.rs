@@ -291,12 +291,8 @@ impl Drop for Uploads {
         if self.paths.is_empty() {
             return;
         }
-        if let (true, Ok(runtime)) = (self.in_flight, tokio::runtime::Handle::try_current()) {
-            let (dir, paths) = (self.dir.clone(), std::mem::take(&mut self.paths));
-            runtime.spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                crate::remove_uploads(&dir, &paths);
-            });
+        if self.in_flight && tokio::runtime::Handle::try_current().is_ok() {
+            crate::schedule_file_cleanup(&self.dir, &self.paths);
             return;
         }
         crate::remove_uploads(&self.dir, &self.paths);
@@ -903,6 +899,17 @@ mod tests {
         assert!(!dir.join("a.png").exists());
         assert!(dir.join("b.png").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_removes_an_in_flight_append_before_its_timer_fires() {
+        let _guard = crate::tests::UPLOAD_TEST_LOCK.lock().await;
+        let dir = scratch();
+        drop(Uploads { dir: dir.clone(), paths: saved(&dir, "a.png"), in_flight: true });
+        assert!(dir.join("a.png").exists());
+        crate::transcription::remove_local_uploads();
+        assert!(!dir.join("a.png").exists());
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

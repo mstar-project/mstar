@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol
 
 import torch
 
+from mstar.distributed.utils import kv_head_replicas
+
 if TYPE_CHECKING:
     from mstar.engine.resources.attn.config import SpExchange
     from mstar.engine.resources.base import Resource
@@ -105,6 +107,21 @@ class RoutingMirror(Protocol):
         walk that uses the resource), so the resource may hold what it left."""
 
 
+def split_heads(qo_heads: int, kv_heads: int, shards: int) -> tuple[int, int]:
+    """Return the query heads and KV heads of one rank. `kv_head_replicas` holds the rule for the KV heads."""
+    refusal = (
+        f"{kv_heads} KV and {qo_heads} query heads don't split {shards} ways: the node's head shards "
+        "must divide the query heads, and divide or be a multiple of the KV heads"
+    )
+    if min(qo_heads, kv_heads, shards) < 1 or qo_heads % shards:
+        raise ValueError(refusal)
+    try:
+        kv_per_rank, _ = kv_head_replicas(kv_heads, shards)
+    except ValueError as e:
+        raise ValueError(refusal) from e
+    return qo_heads // shards, kv_per_rank
+
+
 @dataclass
 class NodeResourceSpec(ABC):
     resource_key: str
@@ -124,6 +141,10 @@ class NodeResourceSpec(ABC):
     def __post_init__(self):
         if not isinstance(self.nodes, set):
             self.nodes = set(self.nodes)
+
+    def check_head_shards(self, shards: int) -> None:
+        """Raise ValueError for a split the builder cannot make, leaving the declaration intact."""
+        return
 
     def depends_on(self) -> set[str]:
         """Keys whose specs this one builds against; the engine resolves them
@@ -236,6 +257,11 @@ class NodeResourceSpec(ABC):
         so a resource the deployment declares needs no model code to take request
         settings."""
         return None
+
+    def size_for(self, requests: int) -> None:
+        """Size a pool that gives each request a slot for ``requests`` requests, the deployment's
+        ``max_concurrent_requests``. A count in the ``resources:`` block replaces it."""
+        return
 
     def capacity_problem(
         self, requests: int, request: "ResourceReqConfig | None", axis_sizes: Sequence[Mapping[str, int]] = (),

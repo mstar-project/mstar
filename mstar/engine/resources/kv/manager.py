@@ -42,7 +42,7 @@ from mstar.engine.resources.kv.config import (
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool, PageCopies
 from mstar.engine.resources.kv.format import KV_FORMATS, PlainKV
-from mstar.engine.resources.kv.host_writes import HostWrites
+from mstar.engine.resources.kv.host_writes import HostWrite, HostWrites
 from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key, page_names
 from mstar.engine.resources.kv.plan import (
     SINK_PAGE,
@@ -412,7 +412,8 @@ class HostCover(NamedTuple):
 class Allotment:
     """Pages an admitted request may take from free and evictable pages: the pages it asked for, less the
     cache hits another request holds, and less what a window doesn't hold once its prompt is written. A
-    guaranteed request's hits come off when it adopts its lease. ``remaining`` is its share of `KVManager._unused`, and
+    guaranteed request's hits come off when it adopts its lease. ``next_pages`` counts the pages the request takes next
+    past it (`KVManager._takes_next`). ``remaining`` is its share of `KVManager._unused`, and
     ``asks_again`` is the least the request asks for once it gives the allotment back, which `unreserve` puts back in
     `_asks`: the pages it asked for, or what its grant needed once it has waited for a shortage. An allotment for a
     request on the host covers its reload, and ``returning`` is set while the request returns from the host: the
@@ -428,6 +429,7 @@ class Allotment:
     request in a pool whose requests the worker moves (`KVManager.moves`), and none otherwise. `KVManager._count`
     sets all three."""
     pages: int
+    next_pages: int = 0
     remaining: int = 0
     asks_again: int = 0
     returning: int | None = None
@@ -626,6 +628,8 @@ class KVManager(AttentionResource):
     supports_split_steps = True
     # the node's sequence shard, which refuses a write outside an exchange (`check_bypass`)
     _sequence_shard = None
+    # whether a grant's unwritten slots are zeroed (`clear_grants`)
+    _clears_grants = False
     # this pool's resident tables, once a node's planner bound them
     _resident: "KVResidentTables | None" = None
     # Tokens a commit can run ahead of what has been read back and keyed, past
@@ -710,10 +714,7 @@ class KVManager(AttentionResource):
         )
         self._needs_remote_transfer = needs_remote_transfer
 
-        self._arena = new_page_arena(cfg.num_units)
-        # take SINK_PAGE out of circulation; the allocator is FIFO from 0
-        sink = self._arena.acquire(1)
-        assert sink == [SINK_PAGE], f"expected page {SINK_PAGE} first, got {sink}"
+        self._open_arena()
         self._transfer = KVTransferManager(
             transfer_engine_info,
             self.kv_cache,
@@ -801,8 +802,11 @@ class KVManager(AttentionResource):
         self._trails_counts = _DEBUG_ASSERTS and leads and self._world_size > 1
         # set by the engine on rank 0 of a TP node
         self.journal: Callable[..., None] | None = None
-        # set by the engine on every rank so request-log lines print the wire id, not the worker's handle
+        # set by the engine on every rank so request-log lines print the wire id, not the worker's handle.
+        # Main thread only: the graph runtime releases the GIL inside a call and raises on a second caller meanwhile.
         self.rid_str: Callable[[Any], str] = str
+        # handle -> wire id, resolved at ingest for the admission line, which the GPU thread writes
+        self._wire_rids: dict[Any, str] = {}
         # An allotment covers the labels `_nodes` open.
         # `_asks` holds the pages each waiting request asks for: what `ask` counted for one with no allotment yet,
         #   which its allotment is sized from, or the shortage one that holds its allotment waits on (`_wait`).
@@ -818,6 +822,8 @@ class KVManager(AttentionResource):
         #   decided at their first `ask`, or later when the host has no room to set aside for their move.
         # `_borrowable` counts the pages of `_unused` that guaranteed requests lend, which preemptible requests a drop
         #   can always free may borrow (`_borrows`).
+        # `_next_pages` counts the pages admitted requests take next past their allotments (`Allotment.next_pages`).
+        # `_ended` holds the requests whose reply ended, which take no more pages.
         # `_changes` moves whenever an allotment's counts or a request's class change, and `_reclaim` holds the last
         #   `_reclaimable` with the arena's, the pool's and the index's counts it was walked at.
         # `_snapshots` holds the pools that restore a hit's recurrent state. A prefill hit counts only as far as they
@@ -841,6 +847,8 @@ class KVManager(AttentionResource):
         self._shared = 0
         self._guaranteed: set[str] = set()
         self._borrowable = 0
+        self._next_pages = 0
+        self._ended: set[str] = set()
         self._changes = 0
         self._reclaim: tuple[tuple, int] | None = None
         self._snapshots: list["RecurrentStatePool"] = []
@@ -849,6 +857,7 @@ class KVManager(AttentionResource):
         self._keeper: str | None = None
         self._made: str | None = None
         self._passers: set[str] = set()
+        self._oldest: Callable[[str], bool] = lambda _rid: False
         self._oldest_return: Callable[[str], bool] = lambda _rid: False
         # Preemption state.
         # `_earmarks`: request -> the earmark it holds until its victims have moved.
@@ -873,8 +882,6 @@ class KVManager(AttentionResource):
         # copy-only H2D into those, see `_stage_decode_plan_state`
         self._plan_stager = PinnedStager(torch.long)
         self._cg_max_seq_len = 0
-        # the SINK_PAGE run a plan points its sink rows at
-        self._sink_pages = self._arena.new_stream()
         # FlashInfer's index arrays from page-locked memory (see PinnedIndexRing)
         self._indptr_ring = (
             PinnedIndexRing() if kv_pinned_indptrs() and torch.cuda.is_available() else None
@@ -928,6 +935,48 @@ class KVManager(AttentionResource):
         # with `_admit_reserved_pages`.
         self._admit_covers: list[HostCover] = []
 
+    def _open_arena(self) -> None:
+        self._arena = new_page_arena(self.config.num_units)
+        # take SINK_PAGE out of circulation; the allocator is FIFO from 0
+        sink = self._arena.acquire(1)
+        assert sink == [SINK_PAGE], f"expected page {SINK_PAGE} first, got {sink}"
+        # the SINK_PAGE run a plan points its sink rows at
+        self._sink_pages = self._arena.new_stream()
+
+    @property
+    def sequence_bytes(self) -> int:
+        if not self.config.grows_at_boot:
+            return 0
+        held = self.kv_cache.nbytes + sum(planes.nbytes for planes in self.kv_cache.aux.values())
+        return held // self.config.num_units * self.config.sequence_units
+
+    def grow(self, sequences: float) -> None:
+        """Reopen the pool with new storage, at the fewest pages any rank of the instance has room for."""
+        cfg = self.config
+        if not cfg.grows_at_boot:
+            return
+        # `pages_of` rounds down, and the pool opened with a page count rounded up
+        num_pages = max(cfg.max_num_pages, cfg.pages_of(cfg.num_units + int(sequences * cfg.sequence_units)))
+        if self._comm_group is not None:
+            [num_pages] = self._comm_group.agree([num_pages])
+        with self._lock:
+            assert self._arena.num_free == cfg.request_pages, f"KV {self.name}: grown with pages in use"
+            sink_run, trail = len(self._sink_pages), self._arena.trail
+            cfg.max_num_pages = num_pages
+            self.kv_cache.allocate(self._device)
+            self._open_arena()
+            self._arena.trail = trail
+            self._extend_sink_pages(sink_run)
+            # capture rows keep an empty stream per label, which belongs to the old arena
+            for streams in self._streams.values():
+                streams.update({label: self._new_stream() for label in streams})
+            if self._index is not None:
+                self._open_index()
+        logger.info(
+            "KV %s: %d pages, %.2f GiB, or %d sequences of %d tokens", self.name, num_pages,
+            self.kv_cache.nbytes / 2**30, cfg.request_pages // cfg.sequence_units, cfg.max_seq_len,
+        )
+
     @classmethod
     def build(cls, spec: KVSpec, info: EngineResourceInfo):
         # before the cache is allocated: it is sized off the head counts
@@ -944,6 +993,25 @@ class KVManager(AttentionResource):
             nodes=info.nodes,
             host_allowance=info.host_allowance,
         )
+
+    def clear_grants(self) -> None:
+        """From now on, never show a request what an earlier owner of its pages left past its end. An attention asks for
+        this when its kernel multiplies the values there by zero, since a NaN or inf among them would make the row NaN.
+        It asks at capture, before any request holds a page, and it then holds for every attention over the pool.
+
+        A step writes in order, so an earlier owner can only show in the page a stream ends inside:
+
+        - `admit` zeroes the last page of a grant, the one its request may not fill;
+        - `admit` zeroes the page a prompt's chunk stops inside, when the rest of the prompt has the pages past it;
+        - a remote transfer and a cached image copy clear only the slots the copy does not fill.
+
+        A copy from the host overwrites its pages whole, tails included. What a rewind, a reset or a fork uncovers is
+        the request's own, and a finite value there changes nothing."""
+        with self._lock:
+            if not self._clears_grants:
+                # compiles the kernel, and one that can't launch fails the capture and not a request
+                self.kv_cache.clear_slots(SINK_PAGE)
+                self._clears_grants = True
 
     def read_refusal(self, spec: "NodeResourceSpec") -> str | None:
         """Why ``spec``, a resource that depends on this pool, can't read the format the pool is stored in, or None.
@@ -1042,6 +1110,9 @@ class KVManager(AttentionResource):
                 keyed.update(named.growth)
             self._keyed_walks[label] = frozenset(keyed)
         self._prefix_root = root
+        self._open_index()
+
+    def _open_index(self) -> None:
         self._index = PrefixIndex(self._arena)
         # every rank counts the evictable set, since the ranks admit each step from the same room
         self._arena.index = self._index
@@ -1151,6 +1222,9 @@ class KVManager(AttentionResource):
                 else:
                     matched = [self._retain_cached(rid, stream, matched[0])]
                     held = len(matched[0]) * self.config.tokens_per_page
+                if self._world_size == 1:
+                    # above one rank the owner counts `link` reads can differ between ranks
+                    self._index.link(matched[0])
                 # If an image ends inside the next page, look up its cached partial page. Not with windows: the
                 # hit would end inside a page of each window group too.
                 bound = total if dropped is None else min(total, limit * self.config.tokens_per_page)
@@ -1706,10 +1780,10 @@ class KVManager(AttentionResource):
         while chain.cursor < filled:
             key = fingerprint(self._prefix_root, chain.keys[chain.cursor])
             page = stream.page_indices[chain.cursor]
-            # The index files a page under a parent only something else holds. Above one rank the owner counts can
-            # differ between ranks, so only a parent this stream holds is offered there.
+            # Under a parent this stream holds only a copy of, `page` would keep that parent from being evicted
+            # until this stream ends.
             held = chain.cursor > 0 and stream.page_indices[chain.cursor - 1] == parent
-            inserted = self._index.insert(key, page, parent if self._world_size == 1 or held else None)
+            inserted = self._index.insert(key, page, parent if held else None)
             if not inserted:
                 # another request filled this page first and its copy is the
                 # one the index names; ours stays private to this stream
@@ -1754,14 +1828,32 @@ class KVManager(AttentionResource):
 
     def after_output_copy(self, step: KVStep) -> None:
         """Copy up to a step's share of the queued pages to the host. The worker has seen ``step`` finish on the
-        device, so every page queued by its commit or an earlier one is final. Nothing waits on the copy."""
+        device, so every page queued by its commit or an earlier one is final."""
         writes = self._host_writes
-        if writes is None or not writes.queued:
+        if writes is None:
             return
+        writes.done = step.commits
+        self._write_to_host(writes)
+
+    def start_host_copy(self) -> torch.Event | None:
+        writes = self._host_writes
+        if writes is None or not (writes.queued or writes.landing) or self._cpu_pool.moving:
+            return None
         with self._lock:
-            write = writes.take(step.commits)
+            writes.land()
+            if writes.landing:
+                return writes.last_event
+        write = self._write_to_host(writes)
+        return None if write is None else write.event
+
+    def _write_to_host(self, writes: HostWrites) -> HostWrite | None:
+        if not writes.queued:
+            return None
+        with self._lock:
+            write = writes.take()
         if write is not None:
             writes.launch(write, self.kv_cache.tensor, self._lock)
+        return write
 
     def _cache_image_end(self, stream: CacheStream, chain: PrefixChain, end: int, key: bytes) -> None:
         """Cache the page up to the image's end. When the text after the image changes,
@@ -1803,7 +1895,7 @@ class KVManager(AttentionResource):
         request_log.debug(
             "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
             "prompt already cached %s, replica %s",
-            self.name, self.rid_str(segment.request_id), segment.label,
+            self.name, self._wire_rids.get(segment.request_id, segment.request_id), segment.label,
             matched, chain.keyed_pages, chain.from_host,
             bool(matched) and matched == chain.keyed_pages,
             self._replica,
@@ -2261,6 +2353,9 @@ class KVManager(AttentionResource):
             self.flush_chain_backlog()
         if overrides is None:
             overrides = KVReqConfig()
+        # only a request with keys gets an admission line
+        if overrides.prefix_keys and request_log.isEnabledFor(logging.DEBUG):
+            self._wire_rids[rid] = self.rid_str(rid)
         # guards `_streams`/`_overrides` against a concurrent admit/plan/commit
         # or reset/remove on another thread (see `_lock`)
         with self._lock:
@@ -2426,6 +2521,9 @@ class KVManager(AttentionResource):
                 if not alloc_res.success:
                     return AdmitOutcome(ok=False, reason=alloc_res.error)
 
+                if self._clears_grants and alloc_res.new_pages:
+                    # Leave the arriving slots to the transport, whichever stream it writes on.
+                    self.kv_cache.clear_slots(alloc_res.new_pages[-1], (new_len - 1) % self.config.tokens_per_page + 1)
                 fut = self._transfer.start_async_retrieve(
                     start_len=old_len, end_len=new_len,
                     local_page_indices=stream.page_indices,
@@ -2535,8 +2633,7 @@ class KVManager(AttentionResource):
             self._add_host_copy(copy)
             stream.host_copy = copy
             self._recount(rid)
-        self._cpu_pool.copy_in(self.kv_cache.tensor, PageCopies(gpu=fresh, cpu=host))
-        copy.event = self._cpu_pool.record()
+        copy.event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=fresh, cpu=host))
         return label
 
     def _note_looked_up(self, rid: str) -> None:
@@ -2548,6 +2645,11 @@ class KVManager(AttentionResource):
             for stream in streams.values()
         ):
             self._looked_up.add(rid)
+
+    def _record_grant(self, grant: Reservation) -> None:
+        self._admit_reserved_pages.append(grant)
+        if self._clears_grants and not grant.group:
+            self.kv_cache.clear_slots(grant.pages[-1])
 
     def admit(self, step: KVStep, ctx: StepContext) -> AdmitOutcome:
         if self._deferred:
@@ -2659,7 +2761,7 @@ class KVManager(AttentionResource):
                     if not alloc_res.success:
                         return AdmitOutcome(ok=False, reason=alloc_res.error)
                     if alloc_res.new_pages:
-                        self._admit_reserved_pages.append(Reservation(
+                        self._record_grant(Reservation(
                             rid, to_label, 0, alloc_res.new_pages, trail, alloc_res.took_back,
                         ))
 
@@ -2728,9 +2830,16 @@ class KVManager(AttentionResource):
                             ok=False, reason=self._sized_refusal(step, ctx, alloc_res.error),
                         )
                     if alloc_res.new_pages:
-                        self._admit_reserved_pages.append(Reservation(
+                        self._record_grant(Reservation(
                             rid, label, g, alloc_res.new_pages, trail, alloc_res.took_back,
                         ))
+
+            if ahead and self._clears_grants:
+                for segment, stream in marked:
+                    # a grant zeroed the last page a chunked row reserved, and this chunk can stop inside one before it
+                    page, filled = divmod(stream.stored_len + segment.span, page_size)
+                    if filled and stream.stored_len <= page * page_size and page < stream.page_indices.n - 1:
+                        self.kv_cache.clear_slots(stream.page_indices[page])
 
             # marked here rather than in plan so the mark also covers
             # admit -> plan, where an offload would otherwise release pages
@@ -3395,7 +3504,10 @@ class KVManager(AttentionResource):
                     continue
                 if stream.lease is not None and stream.stored_len:
                     whole, end = divmod(stream.stored_len, self.config.tokens_per_page)
-                    self.kv_cache.copy_slots(stream.lease.image_page, stream.page_indices[whole], end)
+                    page = stream.page_indices[whole]
+                    self.kv_cache.copy_slots(stream.lease.image_page, page, end)
+                    if self._clears_grants:
+                        self.kv_cache.clear_slots(page, end)
                 # no walk writes the cached image end, so releasing it also shrinks the allotment
                 self._release_lease(rid, stream, refund=False)
                 self._recount(rid)
@@ -4482,7 +4594,7 @@ class KVManager(AttentionResource):
                 copies.cpu.extend(host[len(run):])
             if allotment is not None and allotment.returning is not None:
                 allotment.pages, allotment.returning = self._held(rid) + allotment.returning, None
-                self._recount(rid)
+            self._recount(rid)
         # The streams stay marked offloaded while the copies are queued outside
         # the lock, so nothing extends or claims their pages.
         self._cpu_pool.copy_in(self.kv_cache.tensor, copies)
@@ -4824,11 +4936,13 @@ class KVManager(AttentionResource):
             self._dropped.pop(rid, None)
             self._rebuilt.pop(rid, None)
             self._chain_lookup.pop(rid, None)
+            self._wire_rids.pop(rid, None)
             self._transfer.remove_request(rid)
             self._settle(rid, self._spare() - room, allotment)
             self._forget_earmark(rid)
             self._ran_short.pop(rid, None)
             self._passers.discard(rid)
+            self._ended.discard(rid)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
 
@@ -4917,6 +5031,12 @@ class KVManager(AttentionResource):
                     borrowable += allotment.remaining - allotment.taken_back
             assert unused == self._unused, (
                 f"the streams leave {unused} allotted pages unused, but the pool counts {self._unused}"
+            )
+            next_pages = sum(
+                self._takes_next(rid, allotment, allotment.remaining) for rid, allotment in self._allotments.items()
+            )
+            assert next_pages == self._next_pages, (
+                f"admitted requests take {next_pages} pages next, but the pool counts {self._next_pages}"
             )
             assert borrowable == self._borrowable, (
                 f"guaranteed requests lend {borrowable} pages, but the pool counts {self._borrowable}"
@@ -5117,12 +5237,23 @@ class KVManager(AttentionResource):
         """The pages ``rid`` would hold once the loops this worker runs reach their caps."""
         if rid not in self._footprints:
             overrides = self._overrides[rid]
-            caps = {loop: cap if loop in self.local_loops else 0 for loop, cap in (overrides.loop_caps or {}).items()}
-            self._footprints[rid] = overrides.pages(self._nodes, caps, self.config)
+            self._footprints[rid] = overrides.pages(self._nodes, self._caps(overrides), self.config)
         return self._footprints[rid]
 
-    def bind_oldest_return(self, is_oldest_return: Callable[[str], bool]) -> None:
-        self._oldest_return = is_oldest_return
+    def bind_oldest(self, is_oldest: Callable[[str], bool], is_oldest_return: Callable[[str], bool]) -> None:
+        self._oldest, self._oldest_return = is_oldest, is_oldest_return
+
+    def _caps(self, overrides: KVReqConfig) -> dict[str, int]:
+        """Each of the request's loops at its cap where this worker runs it, else at 0."""
+        return {loop: cap if loop in self.local_loops else 0 for loop, cap in (overrides.loop_caps or {}).items()}
+
+    def rebuild_fits(self, overrides: KVReqConfig) -> bool:
+        """Whether this pool can hold the rebuild of a request opened with ``overrides`` and dropped at its caps. A
+        rebuild takes the pages of the whole history at once, a window's too, so it can need more than the request's
+        footprint."""
+        if len(self.config.groups) == 1:
+            return True
+        return overrides.rebuilt_pages(self._nodes, self._caps(overrides), self.config) <= self.config.request_pages
 
     def reserve(
         self, rid: str, node_name: str, graph_walk: str, published: PublishedKVInfo | None,
@@ -5412,18 +5543,23 @@ class KVManager(AttentionResource):
         allotment = self._allotments.get(rid)
         if rid not in self._guaranteed or allotment is None:
             guaranteed = rid in self._guaranteed
-            return self._class_room(guaranteed, passing, reclaim, borrows=guaranteed or self._borrows(rid))
+            return self._class_room(
+                guaranteed, passing, reclaim, borrows=guaranteed or self._borrows(rid),
+                leaves_growth=allotment is None and not self._oldest(rid),
+            )
         room = self._room()
         return min(room + self._borrowable, allotment.lends + max(0, room)) - (self._kept if passing else 0)
 
-    def _class_room(self, guaranteed: bool, passing: bool, reclaim: bool = True, *, borrows: bool) -> int:
+    def _class_room(
+        self, guaranteed: bool, passing: bool, reclaim: bool = True, *, borrows: bool, leaves_growth: bool = True,
+    ) -> int:
         """`_room_for` a request that holds no guaranteed allotment. A preemptible request that ``borrows`` (`_borrows`)
-        also borrows what guaranteed requests lend, unless one of them waits to take pages back. Where moves happen, a
-        guaranteed request that asks to be admitted counts what moving every preemptible request would free, since it
-        can take that back."""
+        also borrows what guaranteed requests lend, unless one of them waits to take pages back. One that
+        ``leaves_growth`` leaves `_growth_room`. Where moves happen, a guaranteed request that asks to be admitted
+        counts what moving every preemptible request would free, since it can take that back."""
         if not guaranteed:
             lent = self._borrowable if borrows and self._borrowable and not self._taking_back() else 0
-            room = self._room() + lent
+            room = self._room() + lent - (self._growth_room() if leaves_growth else 0)
         elif self._moves and reclaim:
             # Under the lock even from `grew_since`, since the GPU thread opens a label in `_streams` during an admit.
             # The room is read under it too, so a page freed between the two reads isn't counted in both.
@@ -5432,6 +5568,13 @@ class KVManager(AttentionResource):
         else:
             room = self._room()
         return room - (self._kept if passing else 0)
+
+    def _growth_room(self) -> int:
+        """The pages running requests take next. With them taken, the first one to need its page would preempt the
+        newest request, usually the one just admitted. The oldest request leaves none, since it isn't preempted for
+        another preemptible one. A request that waits holding pages isn't counted, since it may be moved for the one
+        that asks."""
+        return self._next_pages - sum(self._allotments[rid].next_pages for rid in self._stalled)
 
     def _borrows(self, rid: str) -> bool:
         """Whether preemptible ``rid`` may borrow what guaranteed requests lend: only when a drop can always give the
@@ -6109,13 +6252,36 @@ class KVManager(AttentionResource):
             self.assert_pages_conserved()
 
     def _count(self, rid: str, allotment: Allotment, remaining: int, taken_back: int) -> None:
-        """Set ``allotment``'s ``remaining`` and ``taken_back``, and what it lends, `_unused` and `_borrowable` with
-        them."""
+        """Set ``allotment``'s ``remaining`` and ``taken_back``, and what it lends and takes next, `_unused`,
+        `_borrowable` and `_next_pages` with them."""
         lends = remaining - taken_back if rid in self._guaranteed and self._moves else 0
+        next_pages = self._takes_next(rid, allotment, remaining) if rid in self._allotments else 0
         self._changes += 1
         self._unused += remaining - allotment.remaining
         self._borrowable += lends - allotment.lends
+        self._next_pages += next_pages - allotment.next_pages
         allotment.remaining, allotment.taken_back, allotment.lends = remaining, taken_back, lends
+        allotment.next_pages = next_pages
+
+    def _takes_next(self, rid: str, allotment: Allotment, remaining: int) -> int:
+        """The pages ``rid`` takes next past the ``remaining`` ones of its allotment: what one iteration of the loops
+        that grow its labels writes, up to its footprint, and none once its reply ended."""
+        # Until its first write, `_grows` also counts the cache hits of a request that reserved its whole reply.
+        reserved = allotment.asks_again >= self._footprint(rid) or (allotment.passed and not allotment.was_passer)
+        if rid in self._ended or (reserved and self._unwritten(rid)):
+            return 0
+        iteration = sum(
+            -(-slots // group.page_size)
+            for layout in (self._overrides[rid].kv_layout or {}).values() for _, slots in layout.growth
+            for group in self._groups
+        )
+        return min(iteration, max(0, self._grows(rid) - remaining))
+
+    def stop_growing(self, rid: str) -> None:
+        with self._lock:
+            if rid in self._overrides:
+                self._ended.add(rid)
+                self._recount(rid)
 
     def _held(self, rid: str) -> int:
         return sum(
@@ -6289,9 +6455,9 @@ class KVManager(AttentionResource):
                         )
                     )
                 stream.page_indices.extend(new_pages)
-                if within:
+                if allotment is not None:
                     took_back = min(within, allotment.taken_back)
-                    # what `_recount` would count, without its pass over the streams
+                    # what `_recount` would count
                     self._count(request_id, allotment, allotment.remaining - within, allotment.taken_back - took_back)
                 stream.generation += 1
                 # a later group's pages have no footprint of their own

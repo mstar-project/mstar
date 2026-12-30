@@ -43,6 +43,7 @@ from transformers import AutoTokenizer
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL, PartitionDefinition
 from mstar.engine.precision import NodePrecision, apply_precision, materialize
+from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.state import (
     Array,
     Attend,
@@ -75,9 +76,10 @@ from mstar.model.base import (
 from mstar.model.components import MoeParallelConfig
 from mstar.model.components.code_predictor_kernels import ResidualCodePredictor
 from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot
-from mstar.model.media_limits import VideoBudget, probe_video
+from mstar.model.media_limits import VideoBudget, largest_image_patches, probe_video
 from mstar.model.multimodal import (
     TEXT,
+    BytePatchNormalizer,
     PromptPart,
     as_uint8_chw,
     check_attachments,
@@ -134,6 +136,9 @@ VISION_GRID = "vision_grid"
 SECONDS_PER_GRID = "seconds_per_grid"
 # the vision tower's rotary frequencies, as the vision_encoder node holds the tower
 VISION_ROTARY_FREQS = "model.rotary_pos_emb.inv_freq"
+# A mixed step's decode rows run on the decode kernel and its prompt rows on the prefill one, instead of every
+# one-token row taking a prefill query tile of its own.
+THINKER_MIXED_SPLIT = CombinedSplit(THINKER_MIXED, prefill_walks=("prefill_text", "prefill_audio", "prefill_vision"))
 
 # Code2Wav streaming knobs a deployment YAML's ``model_kwargs`` may set; the
 # rest of the Code2Wav config comes from the checkpoint.
@@ -393,18 +398,13 @@ class Qwen3OmniModel(Model):
 
         audio = self.config.audio_encoder
         return {
-            AUDIO_ATTN: {
-                "max_segments_per_request": AuTEncoderSubmodule.max_windows_per_replay(audio),
-                # The 512 MB default costs 2 GB across both encoders and slots. FA3 plans take none of it; FA2's
-                # captured plans split KV at the bucket's segment ceiling, ~230 MB here at bs=8.
-                "workspace_mb": 256,
-            },
+            THINKER_ATTN: {"splits": (THINKER_MIXED_SPLIT,)},
+            AUDIO_ATTN: {"max_segments_per_request": AuTEncoderSubmodule.max_windows_per_replay(audio)},
             VISION_ATTN: {
-                # Frames of 256 patches or more fill the largest captured bucket at this many; a step with more
-                # frames runs the block loop eagerly (`PackedBlockLoopEncoder._fits_capture`).
+                # Frames of 256 patches or more fill the largest captured bucket at this many, however many
+                # requests share the step; a request with more runs alone (`step_capacity`), and a pass of it with
+                # more eagerly (`PackedBlockLoopEncoder._fits_replay`).
                 "max_segments_per_step": VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256,
-                # FA2's split-KV partials at the 8192-patch bucket: ~95 MB.
-                "workspace_mb": 128,
             },
         }
 
@@ -944,16 +944,18 @@ class Qwen3OmniModel(Model):
         self, filepath: str, device: str
     ) -> TensorAndMetadata:
         # TODO: support audio in video
-        from qwen_omni_utils.v2_5.vision_process import VIDEO_READER_BACKENDS, fetch_video, smart_nframes
+        import importlib
 
-        install_budgeted_readers(VIDEO_READER_BACKENDS)
+        vp = importlib.import_module("qwen_omni_utils.v2_5.vision_process")
+
+        install_budgeted_readers(vp.VIDEO_READER_BACKENDS, vp)
         # the sampled readers decode the frames fetch_video samples, at full size before resizing them
         probe = probe_video(filepath)
         if probe is not None:
             total, fps, height, width = probe
-            VideoBudget().add(height, width, smart_nframes({"video": filepath}, total_frames=total, video_fps=fps))
+            VideoBudget().add(height, width, vp.smart_nframes({"video": filepath}, total_frames=total, video_fps=fps))
         with header_charged(probe is not None):
-            video_input, video_sample_fps = fetch_video(
+            video_input, video_sample_fps = vp.fetch_video(
                 {"video": filepath},
                 return_video_sample_fps=True,
                 image_patch_size=14,
@@ -1024,11 +1026,13 @@ class Qwen3OmniModel(Model):
         as one signal (``text_inputs.N``), each attachment's tensors as signals
         of their own (``pixel_values.N``, ...).
         """
-        result: NameToTensorList = {}
-
         attached = tensors is not None
         if tensors is None:
             tensors = {}
+        # the raw attachments are spent once prepared: don't hold them for the request's life
+        result: NameToTensorList = {
+            name: [] for name in ("image_inputs", "audio_inputs", "video_inputs") if tensors.get(name)
+        }
 
         # ----- Convert raw modality tensors to PIL/numpy form for HF -----
         raw_image_inputs = tensors.get("image_inputs", [])
@@ -1104,8 +1108,13 @@ class Qwen3OmniModel(Model):
         # modality outputs.  These don't touch text_inputs.
         for img in pil_images:
             img_proc = self._processor.image_processor
-            # inferred, a 1, 3 or 4 px tall image would be read as channels first
-            img_out = img_proc(images=[img], return_tensors="pt", input_data_format="channels_last")
+            img_out = img_proc(
+                images=[img], return_tensors="pt",
+                # bytes, which the vision encoder normalizes on its device
+                do_rescale=False, do_normalize=False,
+                # inferred, a 1, 3 or 4 px tall image would be read as channels first
+                input_data_format="channels_last",
+            )
             result["pixel_values"].append(img_out["pixel_values"])
             grids["image"] += img_out["image_grid_thw"].tolist()
 
@@ -1144,7 +1153,9 @@ class Qwen3OmniModel(Model):
             )
             grids[VIDEO_SECONDS_PER_GRID].append(self._processor.video_processor.temporal_patch_size / fps)
             grids["video"] += torch.as_tensor(vid_out["video_grid_thw"]).tolist()
-            result["pixel_values_videos"].append(vid_out["pixel_values_videos"])
+            # rounded here, as the encoder's patch embed would round them
+            dtype = self.get_node_precision("vision_encoder").param_dtype
+            result["pixel_values_videos"].append(vid_out["pixel_values_videos"].to(dtype))
 
         if not attached:
             return ProcessPromptOutput(self._split_steps(result, plan), {})
@@ -1522,4 +1533,10 @@ class Qwen3OmniModel(Model):
         weights = iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
         loaded = load_hf_weights(tower, ((k.removeprefix(prefix), v) for k, v in weights))
         check_loaded(tower, loaded, "Qwen3-Omni vision tower")
-        return VisionEncoderSubmodule(tower.eval(), self.config)
+        max_pass_patches = pixel_normalizer = None
+        if self._processor is None:
+            logger.warning("With no image processor, Qwen3-Omni's vision encoder runs a video whole, however long")
+        else:
+            max_pass_patches = largest_image_patches(self._processor.image_processor)  # an image can't be cut
+            pixel_normalizer = BytePatchNormalizer.from_processor(self._processor.image_processor).to(device)
+        return VisionEncoderSubmodule(tower.eval(), self.config, max_pass_patches, pixel_normalizer)

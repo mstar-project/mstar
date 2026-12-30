@@ -364,7 +364,7 @@ def _looping_worker(monkeypatch, schedule, speculate, refuse, metrics_on=True):
     w = make_worker(
         worker_id="worker_0", metrics=metrics if metrics_on else None,
         parallel_groups=SimpleNamespace(barrier_all=stub, restore_default_timeout=stub),
-        engine_manager=SimpleNamespace(warmup_all=stub, get_engine=lambda node: eng),
+        engine_manager=SimpleNamespace(warmup_all=stub, boot_memory=stub, get_engine=lambda node: eng),
         communicator=SimpleNamespace(send=stub, wait_for_work=stub),
         wakeup_event=SimpleNamespace(register_future=stub),
         request_state=SimpleNamespace(get_partition_for_node=lambda node: "p"),
@@ -375,7 +375,7 @@ def _looping_worker(monkeypatch, schedule, speculate, refuse, metrics_on=True):
         setattr(w.pipeline, name, stub)
     for name in ("process_messages", "check_ready_tensors", "poll_stream_buffers"):
         setattr(w.ingest, name, stub)
-    for name in ("_init_engine_thread", "_set_in_flight"):
+    for name in ("_init_engine_thread", "_set_in_flight", "copy_to_host"):
         setattr(w.executor, name, stub)
     w.speculator.settle = stub
     w.speculator.build = build_speculation

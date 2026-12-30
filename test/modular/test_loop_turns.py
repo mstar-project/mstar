@@ -95,6 +95,7 @@ def _scheduler(runtime: _Runtime, order: StepOrder) -> tuple[MicroScheduler, Sim
         get_max_rows_in_combined=lambda node, walk: None,
         get_step_order=lambda node, walk: order,
         splits_by_capture_key=lambda node, walk: False,
+        step_capacity=lambda node, walk: None,
         check_ready=lambda node, rid, fwd_info, allow_reload=True: (
             runtime.checked.append(rid) or FULL_ADMIT_OK
         ),
@@ -355,7 +356,7 @@ def _looping_worker(monkeypatch, sched, state, refuse=frozenset()) -> Worker:
     w = make_worker(
         worker_id="worker_0",
         parallel_groups=SimpleNamespace(barrier_all=stub, restore_default_timeout=stub),
-        engine_manager=SimpleNamespace(warmup_all=stub),
+        engine_manager=SimpleNamespace(warmup_all=stub, boot_memory=stub),
         communicator=SimpleNamespace(send=stub, wait_for_work=idle),
         wakeup_event=SimpleNamespace(register_future=stub),
         scheduler=sched,
@@ -365,7 +366,8 @@ def _looping_worker(monkeypatch, sched, state, refuse=frozenset()) -> Worker:
     for name in ("_apply_removes", "_fail_requests", "_apply_drains", "_report_failures", "_teardown",
                  "_drop_rows_whose_loop_stopped", "_handle_admit_failure"):
         setattr(w.pipeline, name, stub)
-    for name in ("pin_this_thread", "_init_engine_thread", "_set_in_flight", "clear_in_flight", "postprocess"):
+    for name in ("pin_this_thread", "_init_engine_thread", "_set_in_flight", "clear_in_flight", "copy_to_host",
+                 "postprocess"):
         setattr(w.executor, name, stub)
     for name in ("process_messages", "check_ready_tensors", "poll_stream_buffers"):
         setattr(w.ingest, name, stub)

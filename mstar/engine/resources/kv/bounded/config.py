@@ -115,6 +115,10 @@ class BoundedKVConfig:
 class BoundedKVSpec(NodeResourceSpec):
     config: BoundedKVConfig
 
+    def check_head_shards(self, shards: int) -> None:
+        if shards > 1:
+            raise ValueError("bounded KV does not shard heads across ranks yet")
+
     @property
     def resource_class(self) -> "type[Resource]":
         from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
@@ -126,6 +130,9 @@ class BoundedKVSpec(NodeResourceSpec):
     ) -> list[str]:
         return [f"bounded KV {self.resource_key!r} takes no split steps, so node {node!r} can't split them: run it on "
                 "TP ranks alone"]
+
+    def size_for(self, requests: int) -> None:
+        self.config.max_slots = requests
 
     def capacity_problem(
         self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),

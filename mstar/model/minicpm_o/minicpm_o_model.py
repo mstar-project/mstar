@@ -236,20 +236,18 @@ class MiniCPMOModel(Model):
         that many full ones; a burst that overfills it stalls with no reply able to
         finish."""
         resources = config.get("resources") or {}
-
-        check_token2wav_slots(T2W_KEYS, resources, T2W_DEFAULT_SLOTS, config_path)
-
         tts = resources.get(TTS_KV) or {}
         reply = -(-self.tts_config.max_position_embeddings // int(tts.get("page_size") or DEFAULT_PAGE_SIZE))
-        pages = int(tts.get("max_num_pages", TTS_KV_PAGES))
+        pages = tts.get("max_num_pages", TTS_KV_PAGES)
         cap = config.get("max_concurrent_requests")
-        # and the pool's sink page
-        if cap is None or pages < int(cap) * reply + 1:
+        # and the pool's sink page. The conductor checks an `auto` pool once it has its size
+        if cap is None or pages != "auto" and int(pages) < int(cap) * reply + 1:
             raise ValueError(
                 f"{config_path}: resources.{TTS_KV}.max_num_pages ({pages}) must hold "
                 f"max_concurrent_requests ({cap}) full spoken replies of {reply} pages, plus a sink page: "
                 "nothing else caps the replies the TTS holds at once, and a burst past the pool stalls"
             )
+        check_token2wav_slots(T2W_KEYS, resources, int(cap) + 1, config_path)
 
     def checkpoint_path(self) -> str | None:
         return self.local_dir

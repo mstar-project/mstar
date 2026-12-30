@@ -21,6 +21,7 @@ from mstar.engine.resources.attn.config import (
     AttentionStep,
     derive_kv_groups,
 )
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import (
@@ -459,6 +460,8 @@ def test_a_full_draft_block_hiding_no_keys_never_verifies_on_fa3(monkeypatch, ba
 
     monkeypatch.setattr(CpuPlatform, "cuda_capability", lambda self, device=None: (9, 0))
     monkeypatch.setattr(fa3_paged, "fa3_paged_unavailable_reason", lambda *args: None)
+    no_room = Workspace(torch.empty(0, dtype=torch.uint8), "test")
+    monkeypatch.setattr(Workspace, "for_device", lambda *args, **kwargs: no_room)
     cfg = PagedKVConfig(num_layers=1, num_kv_heads=8, head_dim=64, num_qo_heads=24, max_seq_len=4096,
                         max_num_pages=64)
     info = EngineResourceInfo(device=torch.device("cuda"), compute_dtype=torch.bfloat16,

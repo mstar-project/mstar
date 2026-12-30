@@ -164,6 +164,8 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path, tmp_p
     model = _FACTORIES["ChatterboxModel"](deployment["model"], deployment["model_kwargs"], tmp_path, monkeypatch)
     _assert_equal_per_key(enabled_resources(model, {}, StateSetup()), _reference_specs(model))
     expected = _reference_specs(model)
+    for spec in expected:
+        spec.size_for(deployment["max_concurrent_requests"])
     apply_yaml_overrides(expected, deployment)
     kv_dtype = _compute_dtype(model, deployment, expected)
     _assert_equal_per_key(serving_resources(model, deployment), expected, kv_dtype)

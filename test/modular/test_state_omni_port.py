@@ -55,7 +55,7 @@ from mstar.model.qwen3_omni.config import (
     Qwen3OmniModelConfig,
     VisionEncoderConfig,
 )
-from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel
+from mstar.model.qwen3_omni.qwen3_omni_model import THINKER_MIXED_SPLIT, Qwen3OmniModel
 from mstar.model.qwen3_omni.submodules import (
     AudioEncoderSubmodule,
     TalkerSubmodule,
@@ -95,7 +95,10 @@ def _reference(c: Qwen3OmniModelConfig) -> list:
             num_layers=kt.num_hidden_layers, num_kv_heads=kt.num_key_value_heads, head_dim=c.talker_head_dim,
             max_seq_len=tt.max_position_embeddings, num_qo_heads=kt.num_attention_heads,
         )),
-        AttentionSpec(resource_key=THINKER_ATTN, nodes={"Thinker"}, config=AttentionConfig(kv_cache=THINKER_KV)),
+        AttentionSpec(
+            resource_key=THINKER_ATTN, nodes={"Thinker"},
+            config=AttentionConfig(kv_cache=THINKER_KV, splits=(THINKER_MIXED_SPLIT,)),
+        ),
         AttentionSpec(resource_key=TALKER_ATTN, nodes={"Talker"}, config=AttentionConfig(kv_cache=TALKER_KV)),
         # the Thinker's layers apply their own 3D MRoPE, so nothing rotates through it
         PositionSpec(
@@ -118,13 +121,13 @@ def _reference(c: Qwen3OmniModelConfig) -> list:
                 num_qo_heads=c.audio_encoder.encoder_attention_heads,
                 num_kv_heads=c.audio_encoder.encoder_attention_heads,
                 head_dim=c.audio_encoder.head_dim,
-                max_segments_per_request=AuTEncoderSubmodule.max_windows_per_replay(c.audio_encoder), workspace_mb=256,
+                max_segments_per_request=AuTEncoderSubmodule.max_windows_per_replay(c.audio_encoder),
             ),
         ),
         RaggedAttentionSpec(
             resource_key=VISION_ATTN, nodes={"vision_encoder"}, labels={"main"}, config=RaggedAttentionConfig(
                 num_qo_heads=c.vision.num_heads, num_kv_heads=c.vision.num_heads, head_dim=c.vision.head_dim,
-                max_segments_per_step=VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256, workspace_mb=128,
+                max_segments_per_step=VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256,
             ),
         ),
     ]

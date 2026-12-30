@@ -166,10 +166,8 @@ def _manager(monkeypatch, fa3_reason=None, verify_backend="fa3", span=4, heads=(
         num_layers=1, head_dim=8, num_qo_heads=heads[0], num_kv_heads=heads[1], page_size=PAGE, max_num_pages=40,
         max_seq_len=64,
     )
-    manager = fi_mod.FlashInferManager("kv", CPU, torch.bfloat16, kv_config, verify_span=span,
-                                       verify_backend=VerifyBackend.parse(verify_backend), **kwargs)
-    manager._workspaces = types.SimpleNamespace(get=lambda label, slot: None)
-    return manager
+    return fi_mod.FlashInferManager("kv", CPU, torch.bfloat16, kv_config, verify_span=span,
+                                    verify_backend=VerifyBackend.parse(verify_backend), **kwargs)
 
 
 class _Planned:

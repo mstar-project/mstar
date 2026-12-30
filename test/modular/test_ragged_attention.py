@@ -65,13 +65,6 @@ TOL = 3e-2                      # bf16 vs an fp32 reference; observed ~8e-3
 ATTN = "ragged"
 
 
-@pytest.fixture(autouse=True)
-def _small_workspaces(monkeypatch):
-    # WorkspacePool allocates this many MB per (label, slot); the default 512
-    # would be ~half a gigabyte per wrapper for tests that build several.
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "64")
-
-
 # --- helpers ---------------------------------------------------------------
 
 def cu(seg_lens: list[int]) -> torch.Tensor:
@@ -159,6 +152,25 @@ def test_eager_accepts_device_cu_seqlens():
     q, k, v = qkv(264)
     w.plan(layout.to(DEVICE))
     close(w.run(q, k, v), ref(q, k, v, layout))
+
+
+def test_a_plan_waits_for_the_last_ones_copy():
+    """FlashInfer stages every plan of a wrapper in one page-locked buffer. A second plan made while the first
+    one's copy is still queued would overwrite it, and the first run would attend by the second's schedule."""
+    w, layouts = wrapper(), [cu([3000, 100, 100]), cu([100, 100, 3000])]
+    q, k, v = qkv(3200)
+    for layout in layouts:
+        w.plan(layout)
+        w.run(q, k, v)
+    busy = torch.eye(8192, device=DEVICE)
+    for _ in range(40):
+        busy = busy @ busy
+    outs = []
+    for layout in layouts:
+        w.plan(layout)
+        outs.append(w.run(q, k, v))
+    for out, layout in zip(outs, layouts, strict=True):
+        close(out, ref(q, k, v, layout))
 
 
 # --- the wrapper, under CUDA graph -----------------------------------------
@@ -511,7 +523,6 @@ def test_preplan_promotes_on_the_next_plan():
 
 
 def test_preplan_requires_a_capture_slot():
-    """Eager wrappers share one workspace per label with the in-flight forward."""
     mgr = manager()
     with pytest.raises(AssertionError, match="preplan requires a captured graph step"):
         mgr.plan(step(8), ctx(["r0"], is_preplan=True))

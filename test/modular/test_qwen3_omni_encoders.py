@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import sys
+import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -28,10 +29,11 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (  # noqa
     Qwen3OmniMoeVisionEncoder,
 )
 
+from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner  # noqa: E402
 from mstar.engine.precision import apply_precision  # noqa: E402
 from mstar.engine.resources import RaggedAttentionSpec  # noqa: E402
 from mstar.engine.resources.base import EngineResourceInfo, build_resource  # noqa: E402
-from mstar.engine.resources.step import StepContext  # noqa: E402
+from mstar.engine.resources.step import ADMIT_OK, StepContext  # noqa: E402
 from mstar.engine.state import Array, Attend, Block, KVEntry, Read  # noqa: E402
 from mstar.engine.state.adapters import (  # noqa: E402
     StateSetup,
@@ -43,7 +45,8 @@ from mstar.engine.state.adapters import (  # noqa: E402
 from mstar.model.components.aut_encoder import AuTEncoder, AuTEncoderConfig  # noqa: E402
 from mstar.model.components.aut_submodule import AuTEncoderSubmodule  # noqa: E402
 from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP  # noqa: E402
-from mstar.model.loader import load_hf_weights  # noqa: E402
+from mstar.model.loader import iterators, load_hf_weights  # noqa: E402
+from mstar.model.multimodal import BytePatchNormalizer, normalize_byte_patches  # noqa: E402
 from mstar.model.qwen3_omni.components.vision import Qwen3OmniVisionTower  # noqa: E402
 from mstar.model.qwen3_omni.config import (  # noqa: E402
     AUDIO_ATTN,
@@ -57,6 +60,7 @@ from mstar.model.qwen3_omni.qwen3_omni_model import VISION_GRID, Qwen3OmniModel 
 from mstar.model.qwen3_omni.submodules import AudioEncoderSubmodule, VisionEncoderSubmodule  # noqa: E402
 from mstar.model.utils import check_loaded  # noqa: E402
 
+CPU = torch.device("cpu")
 AUDIO = dict(
     d_model=64, encoder_layers=2, encoder_attention_heads=4, encoder_ffn_dim=128,
     num_mel_bins=16, n_window=50, n_window_infer=200, conv_chunksize=3,
@@ -75,6 +79,7 @@ class StandInRagged:
 
     max_segments_per_request = 64
     max_segments_per_step = 64
+    lean_capture = False
 
     def __init__(self):
         self.spans: list[int] = []
@@ -153,6 +158,30 @@ def vision_pair():
     ragged = StandInRagged()
     _bind(sub, VISION_TOKENS, VISION_ATTN, ragged, config.num_heads, config.head_dim, config.depth)
     return hf, sub, ragged
+
+
+def test_each_vision_block_is_a_compile_region_the_engine_finds(monkeypatch):
+    """The vision node compiles each block on its own (`compile_regions`), not its whole forward, and the
+    engine resolves every path it names to that block."""
+    from mstar.testing_utils.engine import make_engine, make_mgmt
+
+    config = VisionEncoderConfig.from_dict(VISION)
+    tower = Qwen3OmniVisionTower(config, attn_key=VISION_ATTN, array=VISION_TOKENS)
+    sub = VisionEncoderSubmodule(tower, Qwen3OmniModelConfig(vision=config))
+    regions = sub.compile_regions()
+    assert list(regions) == [f"model.blocks.{i}" for i in range(VISION["depth"])]
+    # no examples: a block needs a planned attention step, so it compiles in the capture warm-up
+    assert all(examples == [] for examples in regions.values())
+    assert sub.disable_torch_compile
+
+    forwards = [block.forward for block in tower.blocks]
+    compiled = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: compiled.append(fn) or fn)
+    engine = make_engine(
+        _device_capability=SimpleNamespace(is_available=True), _submodules={"vision_encoder": make_mgmt(sub)},
+    )
+    engine._compile_regions()
+    assert compiled == forwards
 
 
 def test_encoders_declare_ragged_attention():
@@ -251,7 +280,7 @@ def test_vision_frames_and_deepstack_match_hf(vision_pair, grid, replayed):
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
     pixels = torch.randn(t * h * w, patch_numel)
     row = sub.prepare_inputs("prefill_vision", _fwd(grid=grid), {"pixel_values": [pixels]})
-    assert row.input_seq_len == pixels.shape[0]
+    assert row.input_seq_len == pixels.shape[0] and row.tensor_inputs["pixel_values"] is pixels
     step = sub.declare_step("prefill_vision", ["v"], [row])
     assert [s.span for s in step.segments] == [h * w] * t
     assert set(step.state) == {VISION_TOKENS}
@@ -273,6 +302,176 @@ def test_vision_frames_and_deepstack_match_hf(vision_pair, grid, replayed):
         torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.parametrize(("lengths", "passes"), [
+    ([16] * 5, [[16, 16], [16, 16], [16]]),
+    ([24, 16, 8], [[24, 16], [8]]),
+    ([16, 90, 16], [[16], [90], [16]]),
+    ([40], [[40]]),
+], ids=["video", "images", "one too large", "one that fills it"])
+def test_a_step_is_cut_between_segments(vision_pair, monkeypatch, lengths, passes):
+    _, sub, _ = vision_pair
+    leased, planned_whole = _engine_inputs("v"), _engine_inputs("v")
+    leased.piecewise_leases = {VISION_BLOCK_LOOP: object()}
+    assert sub._passes(leased, {"main": lengths}) == [{"main": lengths}], "a tower with no limit runs a step whole"
+    monkeypatch.setattr(sub, "max_pass_patches", 40)
+    assert sub._passes(leased, {"main": lengths}) == [{"main": spans} for spans in passes]
+    assert sub._passes(planned_whole, {"main": lengths}) == [{"main": lengths}]
+
+
+def test_a_step_encoded_in_passes_matches_hf(vision_pair, monkeypatch):
+    """Each pass plans its own frames through the region, which has no graph here, and an image and a video of another
+    frame size each get their own embeddings and deepstack features. The node's own step declares nothing."""
+    hf, sub, ragged = vision_pair
+    monkeypatch.setattr(sub, "max_pass_patches", 40)
+    planned = []
+    step_runner = SimpleNamespace(
+        admit=lambda step: ADMIT_OK, commit=lambda step: None,
+        plan=lambda step: (ragged.plan(step), planned.append(ragged.spans)),
+    )
+    region = PiecewiseAcceleratorGraphRunner(
+        label="r", config=sub.get_piecewise_accelerator_graph_configs(CPU, torch.float32)[VISION_BLOCK_LOOP],
+        resources={VISION_ATTN: ragged}, step_runner=step_runner, device=CPU, autocast_dtype=None,
+        num_slots=1, state_handles=sub.state_handles,
+    )
+    grids = [[1, 4, 6], [5, 4, 4]]
+    patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
+    pixels = [torch.randn(math.prod(grid), patch_numel) for grid in grids]
+    rows = [
+        sub.prepare_inputs("prefill_vision", _fwd(grid=grid), {"pixel_values": [p]})
+        for grid, p in zip(grids, pixels, strict=True)
+    ]
+    engine_inputs = _engine_inputs("ab")
+    engine_inputs.piecewise_runners = {VISION_BLOCK_LOOP: region}
+    engine_inputs.piecewise_leases = leases = {VISION_BLOCK_LOOP: region.lease_slot(1, 24 + 80)}
+    assert sub.declare_step("prefill_vision", ["a", "b"], rows, piecewise_leases=leases) is None
+    with torch.no_grad():
+        out = sub.forward_batched("prefill_vision", engine_inputs, **sub.preprocess("prefill_vision", None, rows))
+        assert planned == [[24, 16], [16, 16], [16, 16]]
+        for rid, grid, p in zip("ab", grids, pixels, strict=True):
+            want = hf(p, grid_thw=torch.tensor([grid]))
+            torch.testing.assert_close(out[rid]["vision_embeds"][0], want.pooler_output, atol=1e-4, rtol=1e-4)
+            for got, ref in zip(out[rid]["deepstack"], want.deepstack_features, strict=True):
+                torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+
+
+def test_an_image_sent_as_bytes_encodes_as_its_processors_pixels(vision_pair, monkeypatch):
+    """The API server sends an image's patches as bytes, and the encoder normalizes them. A video's come normalized."""
+    _, sub, ragged = vision_pair
+    processor = transformers.Qwen2VLImageProcessor(
+        patch_size=VISION["patch_size"], temporal_patch_size=VISION["temporal_patch_size"], merge_size=2,
+        image_mean=[0.5] * 3, image_std=[0.5] * 3, size={"shortest_edge": 64, "longest_edge": 4096},
+    )
+    image = torch.randint(0, 256, (24, 40, 3), dtype=torch.uint8).numpy()
+    args = {"images": [image], "return_tensors": "pt", "input_data_format": "channels_last"}
+    pixels = processor(**args)["pixel_values"]
+    sent = processor(**args, do_rescale=False, do_normalize=False)
+    normalizer = BytePatchNormalizer.from_processor(processor)
+    assert sent["pixel_values"].dtype == torch.uint8
+    assert torch.equal(normalize_byte_patches(sent["pixel_values"], normalizer), pixels)
+
+    monkeypatch.setattr(sub, "_pixel_normalizer", normalizer)
+    embeds = []
+    for patches in (sent["pixel_values"], pixels):
+        row = sub.prepare_inputs("prefill_vision", _fwd(grid=sent["image_grid_thw"][0].tolist()),
+                                 {"pixel_values": [patches]})
+        step = sub.declare_step("prefill_vision", ["r"], [row])
+        ragged.plan(step)
+        with torch.no_grad(), _opened(sub, step, "r"):
+            packed = sub.preprocess("prefill_vision", None, [row])
+            embeds.append(sub.forward("prefill_vision", _engine_inputs("r"), **packed)["vision_embeds"][0])
+    assert torch.equal(*embeds)
+
+
+def test_an_image_encodes_the_same_beside_a_video(vision_pair, monkeypatch):
+    """Requests share an encoder step. Joined with a video's patches, an image's bytes would become floats that
+    nothing normalizes."""
+    _, sub, ragged = vision_pair
+    columns = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
+    monkeypatch.setattr(sub, "_pixel_normalizer", BytePatchNormalizer(
+        torch.full((columns,), 127.5), torch.full((columns,), 127.5),
+    ))
+    rows = [
+        sub.prepare_inputs("prefill_vision", _fwd(grid=grid), {"pixel_values": [patches]})
+        for grid, patches in (
+            ([1, 4, 6], torch.randint(0, 256, (24, columns), dtype=torch.uint8)),
+            ([3, 4, 4], torch.randn(48, columns, dtype=torch.bfloat16)),
+        )
+    ]
+
+    def encode(rids, inputs):
+        step = sub.declare_step("prefill_vision", list(rids), inputs)
+        ragged.plan(step)
+        with torch.no_grad(), _opened(sub, step, rids):
+            packed = sub.preprocess("prefill_vision", None, inputs)
+            return sub.forward_batched("prefill_vision", _engine_inputs(rids), **packed)
+
+    together = encode("ab", rows)
+    for rid, row in zip("ab", rows, strict=True):
+        alone = encode(rid, [row])[rid]
+        for got, want in zip(
+            [*together[rid]["vision_embeds"], *together[rid]["deepstack"]],
+            [*alone["vision_embeds"], *alone["deepstack"]], strict=True,
+        ):
+            torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+
+
+def test_the_served_encoder_runs_in_passes_of_the_largest_image(vision_pair, monkeypatch):
+    _, sub, _ = vision_pair
+    model = object.__new__(Qwen3OmniModel)
+    model.config, model.local_dir = Qwen3OmniModelConfig(vision=sub.config), ""
+    model._processor = SimpleNamespace(
+        image_processor=SimpleNamespace(
+            size={"longest_edge": 4096 * 4096}, patch_size=16, temporal_patch_size=2, rescale_factor=1 / 255,
+            image_mean=[0.5] * 3, image_std=[0.5] * 3,
+        ),
+    )
+    monkeypatch.setattr(iterators, "iter_safetensors_shards", lambda *args, prefix, **kwargs: (
+        (prefix + name, value) for name, value in sub.model.state_dict().items()
+    ))
+    served = model._create_vision_encoder_submodule("cpu", model.get_node_precision("vision_encoder"))
+    assert served.max_pass_patches == 65536
+    assert served._pixel_normalizer.mean.unique().tolist() == [127.5], "an image's bytes would go in as they are"
+    monkeypatch.setenv("MSTAR_MAX_IMAGE_PIXELS", str(256 * 256))
+    served = model._create_vision_encoder_submodule("cpu", model.get_node_precision("vision_encoder"))
+    assert served.max_pass_patches == served.BLOCK_LOOP_PATCH_BUCKETS[-1], "a pass would leave its graph half empty"
+
+
+def test_a_pass_lets_go_of_its_outputs_before_the_next_one_runs(vision_pair, monkeypatch):
+    """Kept until the end, the passes' outputs would sit in memory beside the step's, 850 MB more on a 90 s clip."""
+    _, sub, _ = vision_pair
+    monkeypatch.setattr(sub, "max_pass_patches", 16)
+    engine_inputs = _engine_inputs("v")
+    engine_inputs.piecewise_leases = {VISION_BLOCK_LOOP: object()}
+    earlier = []
+
+    def encode(engine_inputs, segment_lengths, tensors):
+        assert not any(ref() is not None for ref in earlier), "an earlier pass's output is still held"
+        merged = tensors["pixel_values"][::4].clone()
+        earlier.append(weakref.ref(merged))
+        return {"vision_embeds": [merged]}
+
+    monkeypatch.setattr(sub, "_encode_pass", encode)
+    pixels = torch.arange(48.0).unsqueeze(1)
+    out = sub.forward_batched("prefill_vision", engine_inputs, {"main": [16, 16, 16]}, (48,), pixel_values=pixels)
+    assert len(earlier) == 3 and torch.equal(out["v"]["vision_embeds"][0], pixels[::4])
+
+
+def test_passes_refuse_a_tensor_that_is_not_a_row_a_patch(vision_pair, monkeypatch):
+    _, sub, _ = vision_pair
+    monkeypatch.setattr(sub, "max_pass_patches", 16)
+    engine_inputs = _engine_inputs("v")
+    engine_inputs.piecewise_leases = {VISION_BLOCK_LOOP: object()}
+    with pytest.raises(AssertionError, match="passes over 32 patches can't cut"):
+        sub.forward_batched("prefill_vision", engine_inputs, {"main": [16, 16]}, pixel_values=torch.zeros(8, 4))
+
+
+def test_a_tower_of_two_layouts_refuses_passes(vision_pair, monkeypatch):
+    _, sub, _ = vision_pair
+    monkeypatch.setattr(type(sub), "SEGMENT_LABELS", ("windows", "frames"))
+    with pytest.raises(ValueError, match="can't be cut into whole segments of each"):
+        type(sub)(sub.model, SimpleNamespace(vision=sub.config), max_pass_patches=16)
+
+
 def test_a_vision_row_refuses_pixels_its_grid_does_not_count(vision_pair):
     _, sub, _ = vision_pair
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
@@ -281,12 +480,13 @@ def test_a_vision_row_refuses_pixels_its_grid_does_not_count(vision_pair):
         sub.prepare_inputs("prefill_vision", _fwd(grid=[1, 4, 6]), {"pixel_values": [torch.randn(20, patch_numel)]})
 
 
-def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
+@pytest.mark.parametrize("replayed", [False, True], ids=["eager", "replayed"])
+def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair, replayed):
     """Packed in one step, each request gets its own slice of the embeddings
-    and of every deepstack feature. Qwen3-Omni serves one request a step; this
-    pins the shared encoder's split (Qwen3.5 packs eight) on the outputs a
-    tower with deepstack adds."""
+    and of every deepstack feature, the block loop run eagerly or replayed
+    once for both."""
     hf, sub, ragged = vision_pair
+    assert sub.max_batch_size("prefill_vision") > 1
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
     grids = [[1, 4, 6], [3, 4, 4]]
     pixels = [torch.randn(math.prod(g), patch_numel) for g in grids]
@@ -298,12 +498,27 @@ def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
     ragged.plan(step)
     with torch.no_grad(), _opened(sub, step, "ab"):
         packed = sub.preprocess("prefill_vision", None, rows)
-        out = sub.forward_batched("prefill_vision", _engine_inputs("ab"), **packed)
+        engine_inputs, runner = _engine_inputs("ab"), RegionRunner(sub)
+        engine_inputs.piecewise_runners = {VISION_BLOCK_LOOP: runner}
+        if replayed:
+            engine_inputs.piecewise_leases = {VISION_BLOCK_LOOP: object()}
+        out = sub.forward_batched("prefill_vision", engine_inputs, **packed)
+        assert [c["request_ids"] for c in runner.calls] == ([["a", "b"]] if replayed else [])
         for rid, p, g in zip("ab", pixels, grids, strict=True):
             want = hf(p, grid_thw=torch.tensor([g]))
             torch.testing.assert_close(out[rid]["vision_embeds"][0], want.pooler_output, atol=1e-4, rtol=1e-4)
             for got, ref in zip(out[rid]["deepstack"], want.deepstack_features, strict=True):
                 torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+
+
+def test_vision_requests_share_a_step_up_to_what_one_replay_takes(vision_pair):
+    """The scheduler's patches and frames of a step are a replay's, and a request's are what it runs."""
+    _, sub, ragged = vision_pair
+    patches, frames = sub.step_capacity("prefill_vision")
+    assert patches == sub.BLOCK_LOOP_PATCH_BUCKETS[-1] and frames == ragged.max_segments_per_step
+    assert sub.step_load("prefill_vision", _fwd(grid=[2, 4, 6])) == (48, 2)
+    row = SimpleNamespace(input_seq_len=patches // 2, resource_step_info={"main": (patches // 2,)})
+    assert sub._fits_capture([row] * 2) and not sub._fits_capture([row] * 3)
 
 
 def test_vision_capture_refuses_more_frames_than_a_replay_plans(vision_pair):

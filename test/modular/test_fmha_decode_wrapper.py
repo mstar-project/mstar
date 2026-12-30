@@ -10,13 +10,14 @@ import torch
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn import wrappers as wrappers_mod
 from mstar.engine.resources.attn.base import AttentionManager
-from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend
+from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import FmhaDecodeWrapper, fmha_decode_applies
-from mstar.engine.resources.base import EngineResourceInfo
+from mstar.engine.resources.base import CGSlotKey, EngineResourceInfo
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
-from mstar.engine.resources.step import BucketKey, SlotLease
+from mstar.engine.resources.kv.plan import PagedIndptrs
+from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
 
 _CUDA = torch.device("cuda")
 _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -114,6 +115,42 @@ def test_a_kernel_that_will_not_launch_says_no(monkeypatch):
     assert not wrapper.has_kernel(256, 16)
 
 
+@pytest.mark.parametrize("error", [torch.OutOfMemoryError, torch.AcceleratorError])
+def test_a_failed_device_does_not_look_like_a_missing_kernel(monkeypatch, error):
+    wrapper = _cpu_wrapper(monkeypatch)
+
+    def fail(self, q, kv_cache_layer):
+        raise error("device failure")
+
+    monkeypatch.setattr(FmhaDecodeWrapper, "run", fail)
+    with pytest.raises(error, match="device failure"):
+        wrapper.has_kernel(256, 16)
+
+
+def test_a_faulted_device_whose_launch_raises_a_bare_error_does_not_either(monkeypatch):
+    """FlashInfer checks its descriptors with an error of its own (``Check failed: false``), which says nothing of the
+    fault behind it."""
+    wrapper = _cpu_wrapper(monkeypatch)
+    zeros = torch.zeros
+
+    def launch(self, q, kv_cache_layer):
+        raise RuntimeError("Check failed: false")
+
+    def on_the_cpu(*args, device, **kwargs):
+        return zeros(*args, **kwargs)
+
+    def faulted(device):
+        raise torch.AcceleratorError("an illegal memory access was encountered")
+
+    monkeypatch.setattr(FmhaDecodeWrapper, "run", launch)
+    assert not wrapper.has_kernel(256, 16), "with nothing wrong on the device it is a missing kernel"
+    wrapper._table = SimpleNamespace(device=_CUDA)
+    monkeypatch.setattr(torch, "zeros", on_the_cpu)
+    monkeypatch.setattr(torch.cuda, "synchronize", faulted)
+    with pytest.raises(torch.AcceleratorError, match="illegal memory access"):
+        wrapper.has_kernel(256, 16)
+
+
 class _Recorder:
     def __init__(self, has_kernel=True, **kwargs):
         self.kwargs = kwargs
@@ -145,7 +182,9 @@ def _manager(monkeypatch, decode_fmha, has_kernel=True, applies=True, dtype=torc
         sliding_window=window,
         sm_scale=sm_scale,
     )
-    monkeypatch.setattr(manager, "_workspaces", SimpleNamespace(get=lambda *a: Workspace(torch.zeros(1), "test")))
+    # what `bind_dependencies` reads off the pool, and whether the attention asked it to clear
+    pool = SimpleNamespace(placement=None, clear_grants=lambda: built.update(clears=True))
+    manager.bind_dependencies({"kv": pool})
     return manager, built
 
 
@@ -160,12 +199,33 @@ def test_captured_decode_takes_fmha_when_asked(monkeypatch):
     assert wrapper.kwargs["batch_size"] == 16 and wrapper.kwargs["max_seq_len"] == 1024
     # a config that leaves page_size to the pool still hands the wrapper the pool's page
     assert wrapper.kwargs["page_size"] == manager._kv_config.tokens_per_page
-    assert not built
+    assert built == {"clears": True}
 
 
-def test_fmha_attends_at_the_resources_softmax_scale(monkeypatch):
-    """A model's own scale (Muse Glimmer's) reaches the captured fmha kernel, as
-    it does the paged one."""
+def test_a_lengths_only_step_schedules_only_the_slot_whose_kernel_needs_it(monkeypatch):
+    """Each slot's capture picks its own kernel, so a bucket's two slots can differ: the paged one takes its schedule
+    from the host each step, and the fmha one's graph plans it whole."""
+    manager, _ = _manager(monkeypatch, decode_fmha=True)
+    bucket, scheduled = _decode_lease(bs=2).bucket, []
+    wrappers = [
+        SimpleNamespace(plans_in_graph=True),  # as `FmhaDecodeWrapper`, which has no `plan_schedule`
+        SimpleNamespace(plans_in_graph=False, plan_schedule=lambda *args: scheduled.append(args)),
+    ]
+    indptrs = PagedIndptrs(*(torch.tensor(x, dtype=torch.int32) for x in ([0, 1, 2], [0, 1, 2], [3, 4], [5, 6])),
+                           kv_lens=torch.tensor([5, 6], dtype=torch.int32))
+    for slot, wrapper in enumerate(wrappers):
+        manager._cg_plan_states[CGSlotKey(bucket=bucket, slot=slot, label="main")] = wrapper
+        ctx = StepContext(
+            request_ids=(1, 2), graph_walk="decode", slot=slot, capture=False,
+            slot_lease=SlotLease(bucket=bucket, slot=slot),
+            resident=SimpleNamespace(host_plan_free=set(), lengths_only={(bucket, "kv")}),
+            plan_results={"kv": {"main": SimpleNamespace(cpu_indptrs=indptrs)}},
+        )
+        manager.plan(AttentionStep(), ctx)
+        assert manager._current_plan_states == {"main": wrapper} and len(scheduled) == slot
+
+
+def _fmha_on_100_sms(monkeypatch, **config):
     pytest.importorskip("flashinfer")
     import flashinfer.utils as fi_utils
 
@@ -173,11 +233,24 @@ def test_fmha_attends_at_the_resources_softmax_scale(monkeypatch):
     monkeypatch.setattr(
         fi_utils, "_get_trtllm_gen_multi_ctas_kv_counter_buffer", lambda *args: torch.zeros(4, dtype=torch.uint8),
     )
-    manager, _ = _manager(monkeypatch, decode_fmha=True, sm_scale=0.5)
+    manager, _ = _manager(monkeypatch, decode_fmha=True, **config)
     monkeypatch.setattr(fi_mod, "FmhaDecodeWrapper", FmhaDecodeWrapper)
     monkeypatch.setattr(FmhaDecodeWrapper, "has_kernel", lambda self, head_dim, num_qo_heads: True)
-    wrapper = manager._cg_wrapper(_decode_lease(), "main", 16, False)
+    return manager, manager._cg_wrapper(_decode_lease(), "main", 16, False)
+
+
+def test_fmha_attends_at_the_resources_softmax_scale(monkeypatch):
+    """A model's own scale (Muse Glimmer's) reaches the captured fmha kernel, as
+    it does the paged one."""
+    _, wrapper = _fmha_on_100_sms(monkeypatch, sm_scale=0.5)
     assert wrapper._scale == 0.5
+
+
+def test_fmha_reserves_the_scratch_its_kernel_never_checks(monkeypatch):
+    manager, _ = _fmha_on_100_sms(monkeypatch)
+    head_dim = 256
+    held = manager._workspace.tensor.numel()
+    assert held >= 100 * 256 * (8 + 2 * head_dim), "the kernel would write past it"
 
 
 @pytest.mark.parametrize(
@@ -187,7 +260,7 @@ def test_fmha_attends_at_the_resources_softmax_scale(monkeypatch):
 def test_captured_decode_keeps_the_paged_kernel_otherwise(monkeypatch, decode_fmha, has_kernel, applies):
     manager, built = _manager(monkeypatch, decode_fmha, has_kernel, applies)
     wrapper = manager._cg_wrapper(_decode_lease(), "main", 16, False)
-    assert wrapper.kind == "paged" and built
+    assert wrapper.kind == "paged" and built.keys() == {"paged"}
 
 
 def test_a_kernel_that_is_missing_is_asked_for_once(monkeypatch):
@@ -228,6 +301,7 @@ def test_an_attention_decodes_on_it_unless_the_deployment_turns_it_off(monkeypat
     manager = AttentionManager.build(spec, EngineResourceInfo(
         device=torch.device("cpu"), compute_dtype=torch.bfloat16, dependencies={"kv": kv},
     ))
+    manager.bind_dependencies({"kv": SimpleNamespace(placement=None, clear_grants=lambda: None)})
     assert manager._cg_wrapper(_decode_lease(), "main", 16, False).kind == kind
 
 
@@ -267,3 +341,30 @@ def test_fmha_matches_the_paged_kernel(batch, heads, kv_heads, dim):
     got = fmha.run(q, arena).float()
     ref = paged.run(q, arena).float()
     assert (got - ref).abs().max() < 2e-3
+
+
+@_needs_gpu
+@pytest.mark.parametrize("dim", [64, 128, 256])
+def test_the_kernel_stays_inside_the_scratch_it_reserves(dim):
+    """FlashInfer never checks this kernel's scratch, so one that outgrew it would write over other tensors."""
+    if not fmha_decode_applies(_CUDA):
+        pytest.skip("needs Blackwell")
+    pattern, page, pages = 0xA5, 128, 256
+    workspace = Workspace(torch.empty(1 << 20, dtype=torch.uint8, device=_CUDA), "test")
+    # the most queries a KV head is shared by, over KV long enough to split across the SMs
+    fmha = FmhaDecodeWrapper(
+        workspace_buffer=workspace, num_qo_heads=128, num_kv_heads=1, head_dim=dim,
+        page_size=page, batch_size=4, max_seq_len=page * pages, device=_CUDA,
+    )
+    reserved = workspace.tensor.numel()
+    workspace.tensor.data = torch.full((4 * reserved,), pattern, dtype=torch.uint8, device=_CUDA)
+    indptr = torch.arange(5, dtype=torch.int32) * pages
+    fmha.plan(
+        indptr, torch.arange(pages, dtype=torch.int32).repeat(4), torch.full((4,), page, dtype=torch.int32),
+        kv_lens=torch.full((4,), page * pages, dtype=torch.int32),
+    )
+    arena = torch.randn(pages, 2, page, 1, dim, dtype=torch.bfloat16, device=_CUDA)
+    fmha.run(torch.randn(4, 128, dim, dtype=torch.bfloat16, device=_CUDA), arena)
+    touched = (workspace.tensor != pattern).nonzero()
+    assert len(touched), "the kernel splits this KV, so it uses its scratch"
+    assert touched.max() < reserved

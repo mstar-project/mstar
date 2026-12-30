@@ -4,8 +4,7 @@ import itertools
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
-from fractions import Fraction
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, Type
 
 import torch
@@ -39,7 +38,7 @@ from mstar.graph.base import (
     TensorPointerInfo,
 )
 from mstar.graph.special_destinations import EMPTY_DESTINATION
-from mstar.model.media_limits import VideoBudget, decoding_upload, read_image, video_decode_threads
+from mstar.model.media_limits import VideoBudget, decoding_upload, read_image
 from mstar.model.multimodal import TEXT, PromptPart
 from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import (
@@ -370,11 +369,6 @@ def names_checkpoint(model: "Model") -> bool:
     return type(model).checkpoint_path is not Model.checkpoint_path
 
 
-def video_metadata_dict(metadata_obj) -> dict:
-    # torchcodec>=0.9 reports pixel_aspect_ratio as a Fraction, which the wire codec rejects.
-    return {k: float(v) if isinstance(v, Fraction) else v for k, v in asdict(metadata_obj).items()}
-
-
 _wg_id_counter = itertools.count(1 << 20)
 
 
@@ -615,9 +609,11 @@ def streamed_inputs(model: "Model", graph_walk: str, graph: GraphSection) -> set
 def enabled_resources(model: "Model", model_config: dict, setup: "StateSetup") -> list[NodeResourceSpec]:
     """The resource specs a deployment's YAML turns on, before its ``resources:``
     overrides: the model's declaration and the LoRA spec of its `lora_roots`, less the
-    opt-in specs (``NodeResourceSpec.opt_in``) its ``resources:`` block does not name.
+    opt-in specs (``NodeResourceSpec.opt_in``) its ``resources:`` block does not name. Those that give each request
+    a slot are sized for ``max_concurrent_requests``.
     Raises the first problem with the declaration, for callers that skip
     ``validate_deployment``, which reports them all."""
+    from mstar.engine.resources.spec import check_sizes
     from mstar.engine.state.adapters import node_resources
     from mstar.engine.state.analysis import state_declaration_problems
     from mstar.model.components.lora.modules import declared_lora_spec
@@ -627,10 +623,16 @@ def enabled_resources(model: "Model", model_config: dict, setup: "StateSetup") -
         raise ValueError(problems[0])
     named = (model_config.get("resources") or {}).keys()
     lora = declared_lora_spec(model.lora_roots())
-    return [
+    specs = [
         spec for spec in [*node_resources(model, setup=setup), *([lora] if lora is not None else [])]
         if not spec.opt_in or spec.resource_key in named
     ]
+    requests = model_config.get("max_concurrent_requests")
+    if requests is not None:
+        check_sizes({"max_concurrent_requests": requests})
+        for spec in specs:
+            spec.size_for(requests)
+    return specs
 
 
 def declared_resources(
@@ -1156,7 +1158,10 @@ class Model(ABC):
             NameToTensorList with tensors to MERGE into the request's
             tensor dict.  Typically includes ``text_inputs`` plus any
             model-specific derived tensors.  The returned dict is merged
-            into the existing ``tensors`` dict via ``dict.update``.
+            into the existing ``tensors`` dict via ``dict.update``.  Return
+            ``[]`` under an upload's name when no node reads it. It has to
+            go if a returned tensor shares its memory, since Mooncake refuses
+            to register the same memory twice.
         """
         pass
 
@@ -1244,7 +1249,7 @@ class Model(ABC):
     def load_audio(self, filepath: str, device: str) -> TensorAndMetadata:
         # libsndfile first, so WAV, FLAC, OGG and MP3 do not depend on the
         # FFmpeg build torchcodec happens to load (some base images ship a
-        # video-only one); torchcodec for the other containers. When FFmpeg
+        # video-only one); FFmpeg (torchcodec, else PyAV) for the other containers. When FFmpeg
         # loads, an upload neither decodes is the client's error (400).
         from mstar.model.components.audio_features import load_speech_file
 
@@ -1253,19 +1258,13 @@ class Model(ABC):
         return TensorAndMetadata(data=audio, metadata=dict(sample_rate=rate, num_channels=1))
 
     def load_video(self, filepath: str, device: str):
-        from torchcodec.decoders import VideoDecoder
+        from mstar.model.components.media_io import decode_video
 
-        budget = VideoBudget()
-        frames = []
-        with decoding_upload(filepath, "the video", ffmpeg=True):
-            decoder = VideoDecoder(filepath, device=device, num_ffmpeg_threads=video_decode_threads())
-            for frame in decoder:
-                budget.add(*frame.shape[-2:])
-                frames.append(frame)
-        video = torch.stack(frames)
-        del frames
-        video = video.float().div_(255.0)
-        return TensorAndMetadata(data=video, metadata=video_metadata_dict(decoder.metadata))
+        with decoding_upload(filepath, "the video", ffmpeg="video"):
+            frames = decode_video(filepath, device=device, on_frames=VideoBudget().add)
+        metadata = frames.metadata
+        video = frames.data.float().div_(255.0)
+        return TensorAndMetadata(data=video, metadata=metadata)
 
     def text_output(self) -> TextOutput | None:
         """How this model's text output, token ids, becomes bytes, or None for a

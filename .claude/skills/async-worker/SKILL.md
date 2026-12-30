@@ -50,7 +50,7 @@ The loop is circular, so this starts at an arbitrary point: **batch N is running
 
 **6. Launch N+1.** Submit to the GPU thread, which starts queuing kernels. The main thread then blocks on the step's `launch_started_event` (set at launch, or on completion by `StepExecutor._submit_gpu_step`; timeout `MSTAR_LAUNCH_WAIT_MS`) so it holds off the GIL until the GPU thread reaches the forward launch. Staleness is checked on the GPU thread, after the plan future resolves and after prepare. From submission on, the GPU thread owns the pre-plan.
 
-**7. Postprocess N.** Now wait for the actual GPU work (`event_sync`), D2H the outputs, pre-materialize on the side stream, run `check_stop` to look for EOS, extend prefix hash chains from the host copy of sampled tokens, then route and send outputs. The side stream exists because the default stream has GPU(N+1) queued behind GPU(N)'s outputs by this point.
+**7. Postprocess N.** Now wait for the actual GPU work (`event_sync`), copying cached pages to the host meanwhile (`StepExecutor.copy_to_host`), D2H the outputs, pre-materialize on the side stream, run `check_stop` to look for EOS, extend prefix hash chains from the host copy of sampled tokens, then route and send outputs. The side stream exists because the default stream has GPU(N+1) queued behind GPU(N)'s outputs by this point.
 
 ## Steps beside the chain
 

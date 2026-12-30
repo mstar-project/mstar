@@ -77,7 +77,7 @@ from mstar.engine.resources.step import (
 from mstar.engine.state.adapters import StateSetup, node_handles
 from mstar.engine.state.analysis import host_field_holders, split_read_problems
 from mstar.engine.state.calls import SamplerHandle
-from mstar.engine.state.contract import Array
+from mstar.engine.state.contract import Array, SampleStep
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.engine.verify_cut import SpecCounts, VerifyCut
 from mstar.graph.runtime.base import GraphRuntime
@@ -104,7 +104,7 @@ from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text
 from mstar.utils.device import DeviceCapability
-from mstar.utils.ipc_format import MoveKind, OffloadDelta, ScheduleTPNode
+from mstar.utils.ipc_format import BootMemory, MoveKind, OffloadDelta, ScheduleTPNode
 from mstar.utils.profiler import (
     PhaseLaps,
     mark,
@@ -387,7 +387,7 @@ def share_slot_rotations(submodules: Iterable[SubmoduleManagement]) -> None:
     """Give nodes that share a resource one slot rotation.
 
     Resources key buffers by slot (`KVManager._static_plan_state`, FlashInfer's
-    workspaces), and pre-plan writes the next step's slot while the current
+    wrappers), and pre-plan writes the next step's slot while the current
     step's graph reads its own. Two nodes rotating apart can land on one slot,
     and the pre-plan then overwrites what the running graph is reading.
     """
@@ -520,6 +520,9 @@ class ExecutingBatch:
     # rids whose whole walk this node's resources already hold. They run no
     # forward, but their node still completes so the request reaches its next walk.
     cached_rids: set[str] = field(default_factory=set)
+    # rids whose sampled token the model throws away (`SampleStep.kept_rows`):
+    # each part of a prompt samples one, and only the last part's counts
+    discarded_rids: set[int] = field(default_factory=set)
     # rid -> error, for per-rid stages that raised. The rid leaves the batch;
     # the rest of it runs.
     failed_requests: dict[int, str] = field(default_factory=dict)
@@ -734,6 +737,8 @@ class Engine:
         # the share of the device this worker's allocations may hold once
         # capture is done, None for whatever is free
         self._gpu_memory_fraction = gpu_memory_fraction
+        # bytes the largest step takes, None until boot has measured it, and for good without ``gpu_memory_fraction``
+        self._largest_step: int | None = None
         # node -> `chunk_alignment`, filled on first ask
         self._chunk_alignment: dict[str, int] = {}
         self._resources: dict[str, Resource] = {}
@@ -1144,10 +1149,20 @@ class Engine:
     def _check_rebuild_policies(self, model: "Model") -> None:
         """Raise for a node here whose rebuild policy a rebuild row couldn't run under."""
         combined = model.combined_walk_of()
+        verifies = {
+            node for array in model.declare_state() if isinstance(array, Array) and array.verify_span > 1
+            for node in array.nodes
+        }
         for node, policy in model.rebuild_policies().items():
             mgmt = self._submodules.get(node)
             if mgmt is None:
                 continue
+            if node in verifies and node not in self._verify_cuts:
+                raise ValueError(
+                    f"{type(model).__name__}: {node!r} declares a rebuild policy, but cuts the runs of its verify "
+                    "steps itself. Only the engine's cut (TokenStop.verify_walk) records how many ids each emitted, "
+                    "which the rebuild log needs"
+                )
             refusing = sorted(key for key, resource in mgmt.resources.items() if not resource.supports_drop)
             if refusing:
                 raise ValueError(
@@ -1350,7 +1365,9 @@ class Engine:
                 head_shards=submodule_mgmt.head_shards,
                 capture_stream=capture_stream,
                 token_ladders=submodule_mgmt.token_ladders,
-                step_tokens=functools.partial(self._chunking.max_step_tokens, node_name),
+                step_tokens=functools.partial(
+                    self._chunking.max_step_tokens, node_name, align=self.chunk_alignment(node_name),
+                ),
             )
             self._build_resident_planner(node_name, runner)
             piecewise[node_name] = self._build_piecewise_runners(
@@ -1373,6 +1390,9 @@ class Engine:
         # every bucket sized before any is captured, so one plan weighs them all
         # against the largest eager step on the device
         plan = self._plan_captures(ag_runners, piecewise)
+        if plan is not None and plan.sized and self._gpu_memory_fraction is not None:
+            self._largest_step = plan.floor
+        self._grow_pools(plan)
         for resource in self._resources.values():
             resource.seal_capture_buffers()
 
@@ -1469,6 +1489,8 @@ class Engine:
         """
         if self._device is None or self._device.type != "cuda":
             return None
+        largest_pass = self._largest_pass(piecewise)
+
         def planned(size: Callable[[Any], dict]) -> tuple[dict[str, dict], int, CapturePlan]:
             """A plan over what ``size`` says each runner's buckets cost."""
             pools: dict[str, dict] = {}
@@ -1497,7 +1519,7 @@ class Engine:
                 reusable = max(capped - free, 0)
                 free = min(free, capped)
             free = max(free - sum(resource.deferred_bytes for resource in self._resources.values()), 0)
-            return pools, free, plan_captures(pools, free, reusable)
+            return pools, free, plan_captures(pools, free, reusable, floor=largest_pass)
 
         pools, free, plan = planned(lambda runner: runner.size_captures())
         # a walk's smaller buckets were sized by its largest, which is enough
@@ -1528,6 +1550,54 @@ class Engine:
                     plan.predicted[pool] / 2**20, plan.outside[pool] / 2**20,
                 )
         return plan
+
+    def _largest_pass(self, piecewise: dict[str, dict[str, PiecewiseAcceleratorGraphRunner]]) -> int:
+        """Bytes the largest step takes of those a region runs with no graph, as an encoder does on a large image.
+        0 without ``gpu_memory_fraction``, where the graphs may take everything that is free."""
+        if self._gpu_memory_fraction is None:
+            return 0
+        largest = 0
+        for node_name, runners in piecewise.items():
+            with fp32_precision_scope(self._submodules[node_name].fp32_precision):
+                largest = max([largest, *(runner.eager_peak() for runner in runners.values())])
+        return largest
+
+    def _grow_pools(self, plan: CapturePlan | None) -> None:
+        """Give the resources sized at boot what ``plan`` leaves beside the graphs and the largest eager step. Each
+        takes the same number of full-length sequences, since a request holds one in every pool it uses."""
+        need = {key: size for key, resource in self._resources.items() if (size := resource.sequence_bytes)}
+        if not need:
+            return
+        sized = plan.sized if plan is not None else ()
+        for key in need:
+            nodes = sorted(self._resource_nodes[key])
+            if not any(node in sized or f"{node} piecewise" in sized for node in nodes):
+                raise RuntimeError(
+                    f"resources.{key}: max_num_pages: auto leaves room for the largest step, and boot measured no step "
+                    f"of {nodes}. It measures only steps it can capture, on CUDA or ROCm. Give the pool a page count"
+                )
+        for resource in self._resources.values():
+            resource.grow(plan.room / sum(need.values()))
+        torch.cuda.empty_cache()
+
+    def boot_memory(self) -> BootMemory | None:
+        """What boot left on the GPU. None where it didn't measure the largest step."""
+        if self._largest_step is None:
+            return None
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info(self._device)
+        runners = (submodule_mgmt.capture_runner for submodule_mgmt in self._submodules.values())
+        return BootMemory(
+            free=free,
+            held=self._largest_step + sum(resource.deferred_bytes for resource in self._resources.values()),
+            token=max((runner.token_bytes() for runner in runners if runner is not None), default=0),
+        )
+
+    def grown_pools(self) -> dict[str, int]:
+        """The page count of each pool that sized itself at boot, by resource key."""
+        return {
+            kv.key: kv.cache.config.max_num_pages for kv in self.paged_kv_caches() if kv.cache.config.grows_at_boot
+        }
 
     @contextmanager
     def _capture_into(self, plan: CapturePlan | None, pool: str) -> Iterator[set | None]:
@@ -1974,6 +2044,11 @@ class Engine:
             self._runner.after_output_copy(batch.committed)
         self.host_allowance.refill()
 
+    def start_host_copy(self) -> torch.Event | None:
+        copy = self._runner.start_host_copy()
+        self.host_allowance.refill()
+        return copy
+
     def step_finished(
         self, batch: ExecutingBatch, outputs: dict[str, NameToTensorList],
         host_rows: HostRows | None = None, skip_rids: Collection[int] = (),
@@ -1993,14 +2068,14 @@ class Engine:
 
         ``skip_rids`` names rows whose sampled token is not a real sample -- a
         prompt's non-final chunk -- so keying the chain on it would key a
-        token the request never generated.
+        token the request never generated. ``batch.discarded_rids`` are skipped too.
         """
         keys = self._runner.prefix_chain_keys(batch.node_name)
         if not keys:
             return
         rids = batch.request_ids
-        if skip_rids:
-            rids = [rid for rid in rids if rid not in skip_rids]
+        if skip_rids or batch.discarded_rids:
+            rids = [rid for rid in rids if rid not in skip_rids and rid not in batch.discarded_rids]
             if not rids:
                 return
         # The batch call keys each row under its own walk, so a combined-walk
@@ -2574,7 +2649,8 @@ class Engine:
         ``declare_step`` has to know which resources are already spoken for so
         it doesn't declare them a second time. The lease is settled from the
         same batch size and token count the region will resolve at replay, so
-        the two agree by construction.
+        the two agree by construction. A forward that cuts the step and calls
+        the region once per part has each call resolve its own bucket.
 
         Nothing to take when the whole forward replays: the region is baked
         inside that graph and runs no Python, so the outer step owns its work.
@@ -2765,6 +2841,9 @@ class Engine:
                 step.commit_calls()
                 self._runner.commit(step)
                 batch.committed = step
+                for declared in step.state.values():
+                    if isinstance(declared, SampleStep) and declared.kept_rows is not None:
+                        batch.discarded_rids.update(set(ctx.request_ids) - declared.kept_rows)
                 if submodule_mgmt.resident is not None:
                     submodule_mgmt.resident.commit(step, ctx)
                 else:
@@ -3017,6 +3096,10 @@ class Engine:
             info = batch.per_request_info.get(rid)
             if info is not None and per_key:
                 info.update_publish_info(per_key)
+
+    def stop_growing(self, node_name: str, request_ids: Collection[int]) -> None:
+        """`Resource.stop_growing` for requests whose reply on ``node_name`` ended."""
+        self._runner.stop_growing(request_ids, node_name)
 
     def finalize_stopped_requests(
         self,
@@ -3273,6 +3356,12 @@ class Engine:
             return True
         cg_runner = submodule_mgmt.accelerator_graph_runner
         return cg_runner is not None and cg_runner.captures_walk(graph_walk)
+
+    def step_capacity(self, node_name: str, graph_walk: str) -> tuple[int, ...] | None:
+        return self._submodules[node_name].submodule.step_capacity(graph_walk)
+
+    def step_load(self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo) -> tuple[int, ...]:
+        return self._submodules[node_name].submodule.step_load(graph_walk, request_info)
 
     def capture_group(
         self, node_name: str, graph_walk: str, request_id: int,

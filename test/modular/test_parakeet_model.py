@@ -13,7 +13,7 @@ from mstar.engine.resources.recurrent import RecurrentStateSpec
 from mstar.engine.state.adapters import node_resources
 from mstar.graph.base import GraphNode, Loop, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
-from mstar.model.base import WalkStep
+from mstar.model.base import WalkStep, serving_resources
 from mstar.model.parakeet.config import (
     DECODE_LOOP,
     NUM_FRAMES,
@@ -102,7 +102,8 @@ def test_graph_and_process_prompt(tmp_path, nemotron):
     out = model.process_prompt(None, ["audio"], ["text"], tensors={"audio_inputs": [torch.zeros(8000)]},
                                language="de")
     tensors = out.new_input_tensors
-    assert tensors.keys() == {"audio"} and tensors["audio"][0].shape == (8000,)
+    assert tensors.keys() == {"audio_inputs", "audio"} and tensors["audio"][0].shape == (8000,)
+    assert tensors["audio_inputs"] == [], "the samples share the upload's memory"
     # the encoder frames of 50 mel frames, as the encoder node will count them, and
     # Nemotron's prompt, both host values for the decode steps
     frames = model.config.encoder.output_lengths(8000 // 160)
@@ -190,23 +191,16 @@ def test_one_walk_the_encoder_then_a_decode_loop(tmp_path, nemotron):
     ]
 
 
-def test_startup_refuses_more_requests_than_slots(tmp_path):
+def test_the_state_pool_holds_the_requests_the_yaml_admits(tmp_path):
     model = ParakeetModel(str(_snapshot(tmp_path, nemotron=False)))
-    model.validate_config_yaml({"max_concurrent_requests": 128}, "a.yaml")
-    model.validate_config_yaml(
-        {"max_concurrent_requests": 128, "resources": {TRANSDUCER_STATE: {"max_slots": 129}}}, "a.yaml",
-    )
-    with pytest.raises(ValueError, match="need 129 slots"):
+    for config, slots in (({}, 129), ({"max_concurrent_requests": 200}, 201)):
+        (pool,) = serving_resources(model, config)
+        assert (pool.resource_key, pool.config.max_slots) == (TRANSDUCER_STATE, slots)
+    model.validate_config_yaml({"max_concurrent_requests": 200}, "a.yaml")
+    with pytest.raises(ValueError, match="need 128 slots"):
         model.validate_config_yaml(
             {"max_concurrent_requests": 128, "resources": {TRANSDUCER_STATE: {"max_slots": 128}}}, "a.yaml",
         )
-    with pytest.raises(ValueError, match="need 130 slots"):
-        model.validate_config_yaml({"max_concurrent_requests": 129}, "a.yaml")
-    with pytest.raises(ValueError, match="positive int"):
-        model.validate_config_yaml({"max_concurrent_requests": 0}, "a.yaml")
-    # slot 0 is the sink, so one slot leaves none to admit into, with or without a cap
-    with pytest.raises(ValueError, match="max_slots must be an int >= 2"):
-        model.validate_config_yaml({"resources": {TRANSDUCER_STATE: {"max_slots": 1}}}, "a.yaml")
 
 
 @pytest.mark.parametrize("nemotron", [False, True])

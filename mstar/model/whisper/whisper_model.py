@@ -492,6 +492,7 @@ class WhisperModel(Model):
         )
 
         out: NameToTensorList = {
+            "audio_inputs": [],
             "audio": [window],
             "text_inputs": [torch.tensor(prompt_ids, dtype=torch.long)],
         }

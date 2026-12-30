@@ -407,8 +407,22 @@ class WorkerGraphsDone(MessageBody):
 
 
 @dataclass
+class BootMemory:
+    """What boot left on a worker's GPU, in bytes, for the conductor's ``MediaRoom``."""
+    free: int
+    # what the worker itself still takes of it: its largest step, and tensors that come with the first request
+    held: int
+    # one prompt token in the graphs that read embeddings, 0 if it sized none
+    token: int
+
+
+@dataclass
 class SetupDone(MessageBody):
     worker_id: str
+    # resource key -> the pages each pool with ``max_num_pages: auto`` grew to on this worker
+    pool_pages: dict[str, int] = field(default_factory=dict)
+    # None where boot didn't measure the worker's largest step
+    memory: BootMemory | None = None
 
 
 @dataclass

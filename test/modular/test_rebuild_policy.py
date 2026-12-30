@@ -25,13 +25,18 @@ from mstar.engine.resources import Rebuild, SamplerStep, StepAllowance, StepCont
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PrefixSpan, StreamLayout
 from mstar.engine.resources.sampler.resource import SamplerResource
 from mstar.engine.resources.step import Segment
+from mstar.engine.verify_cut import VERIFY_EMITTED, VERIFY_TOKENS
 from mstar.graph.base import GraphEdge, GraphNode, Loop
 from mstar.model.bagel.bagel_model import BagelModel
 from mstar.model.multimodal import vision_encoder
+from mstar.model.multimodal_decoder import MediaIntake
+from mstar.model.muse.glimmer_model import MuseGlimmerModel
 from mstar.model.orpheus.orpheus_model import OrpheusModel
 from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
+from mstar.model.qwen3_asr.qwen3_asr_model import Qwen3ASRModel, audio_encoder
 from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel
 from mstar.model.rebuild import RebuildPolicy
+from mstar.model.ripple.ripple_model import RippleModel
 from mstar.model.submodule_base import HostRows, chunk_loop_name
 from mstar.worker.host_copies import _LazyHostOutputs
 from mstar.worker.host_pool import HostPool, HostSlice
@@ -173,6 +178,24 @@ def test_a_policy_passes_its_check_on_a_walk_that_chunks(model_class, attrs):
             "no walk runs a chunk Loop"
         )
         policy.check(node, graphs)
+
+
+@pytest.mark.parametrize("model_class, media, copied", [
+    (MuseGlimmerModel, (MediaIntake("image", vision_encoder(), 0, None),), {"prefill_vision": {"vision_embeds"}}),
+    (RippleModel, (), {}),
+    (Qwen3ASRModel, (MediaIntake("audio", audio_encoder(), 0, None),), {"prefill": {"audio_embeds"}}),
+], ids=["glimmer", "ripple", "qwen3_asr"])
+def test_a_sliding_window_or_captured_prefill_model_is_rebuilt_from_its_prompt_walks(model_class, media, copied):
+    """Glimmer and Ripple read most layers' KV through a window, and Qwen3-ASR's prefill is captured. Each rebuilds
+    its LLM by the scaffold's policy, copying what a media walk reads besides the ids."""
+    model = model_class.__new__(model_class)
+    vars(model).update(config=SimpleNamespace(max_position_embeddings=4096, hidden_size=64), media=media,
+                       verify_draft_tokens=0)
+    policies = model.rebuild_policies()
+
+    assert "LLM" in policies, "the LLM is never dropped"
+    reads = policies["LLM"].check("LLM", model.get_graph_walk_graphs())
+    assert {walk: set(names) for walk, names in reads.items() if names} == copied, "a rebuild row would miss a copy"
 
 
 def test_higgs_is_rebuilt_from_its_audio_step_with_the_encoders_output_copied():
@@ -880,9 +903,13 @@ def test_the_vlm_scaffold_keeps_a_request_that_samples_a_pad_id_droppable():
     assert not model.rebuild_policies()[NODE].pad_ids
 
 
+@pytest.mark.parametrize("sampled", [
+    {"new_token": torch.tensor([91])},
+    {VERIFY_TOKENS: torch.tensor([[5, 91, 6]]), VERIFY_EMITTED: torch.tensor([2])},
+], ids=["one id", "a verify step's run"])
 @pytest.mark.parametrize("last, forgotten", [(VISION, True), (PREFILL, False)])
 def test_a_pad_id_sampled_after_several_steps_forgets_the_log_only_when_the_last_step_read_more_than_ids(
-    last, forgotten,
+    last, forgotten, sampled,
 ):
     """The samples go in the rebuild row of a request's last prefill step. A pad there reads an encoder row only
     when that step read an encoder's output, whatever the steps before it read."""
@@ -894,7 +921,7 @@ def test_a_pad_id_sampled_after_several_steps_forgets_the_log_only_when_the_last
         steps.reverse()
     rebuilds._kept[NODE][R] = KeptIds(tuple(LayoutRow(walk, 3) for walk, _ in steps), [r for _, r in steps])
 
-    forgot = rebuilds.keep_samples(_batch((R,)), {}, HostRows((R,), {"new_token": torch.tensor([91])}))
+    forgot = rebuilds.keep_samples(_batch((R,)), {}, HostRows((R,), sampled))
 
     assert (forgot == [R]) == forgotten and (R not in rebuilds._kept[NODE]) == forgotten, (
         "a rebuild row would give the pad an encoder row" if forgotten else "a request whose rebuild is exact was "
@@ -933,6 +960,21 @@ def test_a_drop_is_refused_unless_the_kept_ids_cover_the_kv(why, node, walk, sam
     assert why in rebuilds.refusal(R, node, walk, {"decode_loop": iters}, None)
     rebuilds._kept[NODE][R] = _kept([1, 2], 5, 6)
     assert rebuilds.refusal(R, NODE, DECODE, {"decode_loop": 1}, None) is None, "a request its ids cover was refused"
+
+
+def test_a_request_that_drafts_keeps_the_run_each_verify_step_emits():
+    """A verify step's block holds drafts its sampler refused and tokens past a stop, which the reply never had."""
+    rebuilds = _rebuilds()
+    rebuilds.record(_ran(PREFILL, _rows(R, A)))
+    rebuilds.keep_samples(_batch((R, A)), {}, HostRows((R, A), {"new_token": torch.tensor([5, 0])}))
+
+    rebuilds.keep_samples(_batch((R, A)), {}, HostRows((R, A), {
+        VERIFY_TOKENS: torch.tensor([[6, 7, 8, 9], [1, 2, 3, 4]]), VERIFY_EMITTED: torch.tensor([3, 1]),
+    }))
+
+    assert [list(rebuilds._kept[NODE][rid].sampled) for rid in (R, A)] == [[5, 6, 7, 8], [0, 1]]
+    assert rebuilds.refusal(R, NODE, DECODE, {"decode_loop": 1}, None) is None, "one step emits several ids"
+    assert rebuilds.tokens(R, NODE, None) == 3 + 3, "its rebuild writes the prompt and every id but the last"
 
 
 def test_a_drop_is_refused_until_the_kept_ids_reach_the_host():
