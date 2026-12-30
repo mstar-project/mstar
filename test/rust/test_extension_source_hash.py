@@ -166,10 +166,9 @@ def test_conftest_refuses_a_stale_extension_at_startup(rust_copy, monkeypatch):
     mod.check_rust_extension_fresh(rust_copy)
     with (rust_copy / "src" / "graph" / "runtime.rs").open("a") as f:
         f.write("// stale\n")
-    with pytest.raises(pytest.UsageError, match="maturin develop --release"):
+    with pytest.raises(pytest.UsageError, match="maturin develop --release") as refusal:
         mod.check_rust_extension_fresh(rust_copy)
-    monkeypatch.setenv("MSTAR_ALLOW_STALE_RUST", "1")
-    mod.check_rust_extension_fresh(rust_copy)
-    monkeypatch.delenv("MSTAR_ALLOW_STALE_RUST")
+    assert "--allow-stale-rust" in str(refusal.value)
+    mod.check_rust_extension_fresh(rust_copy, allow_stale=True)
     monkeypatch.setattr(mod.importlib.util, "find_spec", lambda name: None)
     mod.check_rust_extension_fresh(rust_copy)

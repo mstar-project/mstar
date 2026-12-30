@@ -1,19 +1,41 @@
 """Which tests of audio input can run here, asked of the installed packages and never of the code under test: a loader
 that broke would otherwise skip its own test."""
 
-import importlib.util
+import io
+import wave
 
 import pytest
 
 
+def _tiny_wav() -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16_000)
+        wav.writeframes(bytes(64))
+    return buf.getvalue()
+
+
 def _wav_decoder() -> str | None:
-    if importlib.util.find_spec("soundfile") is not None:
+    try:
+        import soundfile  # noqa: F401
+    except Exception:  # noqa: BLE001  missing package or missing libsndfile
+        pass
+    else:
         return "soundfile"
-    if importlib.util.find_spec("av") is not None:
+    try:
+        import av  # noqa: F401
+    except Exception:  # noqa: BLE001  missing package or broken native libs
+        pass
+    else:
         return "av"
     try:
-        import torchcodec.decoders  # noqa: F401
-    except Exception:  # noqa: BLE001  not installed, or no FFmpeg libraries for it, which it reports as a RuntimeError
+        from torchcodec.decoders import AudioDecoder
+
+        # torchcodec 0.16 imports without FFmpeg and fails only when asked to decode
+        AudioDecoder(_tiny_wav()).get_all_samples()
+    except Exception:  # noqa: BLE001  not installed, or no audio-capable FFmpeg libraries
         return None
     return "torchcodec"
 

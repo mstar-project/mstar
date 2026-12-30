@@ -657,6 +657,8 @@ def test_the_warmup_is_a_two_chunk_rollout_at_the_default_size(monkeypatch):
     """The shipped warm-up's image, the model repo's 1868x1040 teaser, comes out at 464x832, the size the decode warms
     at load, and its poses make two chunks."""
     pytest.importorskip("ftfy")  # cleans the prompt
+    pytest.importorskip("regex")
+    pytest.importorskip("scipy")  # resamples camera poses
     from pathlib import Path
 
     import yaml
