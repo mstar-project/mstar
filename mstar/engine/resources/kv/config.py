@@ -440,6 +440,17 @@ class PagedKVConfig(KVConfig):
         return sum(-(-self.max_seq_len // group.page_size) for group in self.groups)
 
     @property
+    def running_units(self) -> int:
+        """Arena pages that sequence holds as it runs: a window group's are its window and a chunk, where the
+        deployment cuts prompts into chunks (``max_chunk_tokens``)."""
+        chunk = max(self.max_chunk_tokens.values(), default=self.max_seq_len)
+        first, *later = self.groups
+        return -(-self.max_seq_len // first.page_size) + sum(
+            min(-(-self.max_seq_len // group.page_size), group.retention.max_pages(group.page_size, chunk))
+            for group in later
+        )
+
+    @property
     def request_pages(self) -> int:
         """Arena pages requests can hold: all but the sink page the KV manager takes at build."""
         return self.num_units - 1
