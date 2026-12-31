@@ -309,8 +309,9 @@ class Admission:
         # Journal only once every resource has reserved, since the other ranks can't undo a reservation.
         for key in taken:
             resource = self._resources[key]
+            count = resource.confirm_reserve(rid)
             if resource.journal is not None:
-                resource.journal(MoveKind.RESERVE, rid, resource.reserved(rid))
+                resource.journal(MoveKind.RESERVE_PAST if key in passing else MoveKind.RESERVE, rid, count)
         self._leave(rid)
         self._admitted.setdefault(rid, {}).update(entry.nodes)
         return entry.nodes

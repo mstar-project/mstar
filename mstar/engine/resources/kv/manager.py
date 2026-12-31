@@ -3083,8 +3083,8 @@ class KVManager(AttentionResource):
     def unreserve(self, rid: str) -> None:
         self.admission.unreserve(rid)
 
-    def reserved(self, rid: str) -> int:
-        return self.admission.reserved(rid)
+    def confirm_reserve(self, rid: str) -> int:
+        return self.admission.confirm_reserve(rid)
 
     def grew_since(self, mark: RoomMark | PassMark) -> bool:
         return self.admission.grew_since(mark)

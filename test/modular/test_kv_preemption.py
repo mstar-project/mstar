@@ -1984,6 +1984,7 @@ def test_room_the_host_set_aside_stays_when_a_host_fetch_holds_the_cached_pages_
     cpu.index.insert_run(keys, cached, None)
     cpu.arena.release(cached)
     assert cpu.reserve("r", 5)
+    cpu.free_reserved()
 
     cpu.retain_run(keys)
 

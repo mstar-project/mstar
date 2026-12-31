@@ -257,6 +257,8 @@ class MoveKind(IntEnum):
     OFFLOAD = 0
     RELOAD = 1
     RESERVE = 2
+    # a RESERVE past the first waiting request
+    RESERVE_PAST = 3
     EARMARK = 4
     DROP = 5
     LAND = 6
@@ -585,14 +587,15 @@ class Resource(ResidentHooks, ABC):
         `remove_request`, which another partition's work can put off."""
         return
 
-    def reserved(self, rid: str) -> int:
-        """How much `reserve` just took for ``rid``, for `replay` to take on the other ranks. 0 where they can count
-        it themselves."""
+    def confirm_reserve(self, rid: str) -> int:
+        """Every resource has now reserved for ``rid``, so what `reserve` took here stands. A change that `unreserve`
+        couldn't undo waits for this. Returns how much was taken, for `replay` to take on the other ranks, or 0 where
+        they can count it themselves."""
         return 0
 
     def replay(self, kind: MoveKind, rid: str | None, count: int, victims: list[str], label: str = "") -> None:
         """Make rank 0's ``kind`` move on this rank, or raise if the move doesn't fit it."""
-        if kind != MoveKind.RESERVE:
+        if kind not in (MoveKind.RESERVE, MoveKind.RESERVE_PAST):
             raise NotImplementedError(f"{type(self).__name__} makes no {kind.name}")
         self.take_reserved(rid)
 

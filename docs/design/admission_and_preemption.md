@@ -351,13 +351,13 @@ For example, an older and a newer request hold 5 pages each of a 10-page pool, a
 
 ## 6. TP followers
 
-Rank 0 journals a decision only when it reads state a follower lacks. It decides every reservation, which goes out once every resource the request asked has reserved for it, the room a short grant counted, a request that waits for its shortage, a flip to guaranteed at admission, each earmark, drop and return, and a request that keeps no ids, and records it in the `OffloadDelta` ([ipc_format.py](../../mstar/utils/ipc_format.py)) it sends with the next `ScheduleTPNode` of any of the worker's lockstep nodes, next to the offloads and reloads the delta already carries. A follower applies the delta before it builds that step, so every rank admits each step from the same counts. Every rank works out the rest from those counts: the host room a reservation sets aside, as a follower replays the reservation, and the host room and the flip to guaranteed inside a step's admit. The host's room changes only with moves every rank makes in rank 0's order, the copies of cached pages included, so it is the same on every rank at each of those points.
+Rank 0 journals a decision only when it reads state a follower lacks. It decides every reservation, which goes out once every resource the request asked has reserved for it, the room a short grant counted, a request that waits for its shortage, a flip to guaranteed at admission, each earmark, drop and return, and a request that keeps no ids, and records it in the `OffloadDelta` ([ipc_format.py](../../mstar/utils/ipc_format.py)) it sends with the next `ScheduleTPNode` of any of the worker's lockstep nodes, next to the offloads and reloads the delta already carries. A follower applies the delta before it builds that step, so every rank admits each step from the same counts. Every rank works out the rest from those counts: the host room a reservation sets aside, as a follower replays the reservation, and the host room and the flip to guaranteed inside a step's admit. The host's room changes only with moves every rank makes in rank 0's order, the copies of cached pages included, so it is the same on every rank at each of those points. What a reservation can't undo, the cached host pages it evicts and a flip to guaranteed that let it in, also waits until every resource has reserved.
 
 ```python
 @dataclass
 class OffloadDelta:
     rids: list[str]
-    kinds: list[MoveKind]   # offload, reload, reserve, earmark, drop, land, guarantee, allot, wait, forget,
+    kinds: list[MoveKind]   # offload, reload, reserve, reserve past, earmark, drop, land, guarantee, allot, wait, forget,
                             # take, file, fetch or arrive
     ...                     # the page counts and victims the kinds carry
 ```

@@ -120,14 +120,18 @@ class CPUPagePool:
 
     def reserve(self, rid: str, pages: int) -> bool:
         """Set ``pages`` aside for ``rid``'s move here, in place of what was set aside for it, or return False when
-        the room isn't there."""
+        the room isn't there. `free_reserved` then evicts for them, which `unreserve` can't undo."""
         if pages > self.arena.num_free + len(self.index.evictable()) - self._set_aside(rid):
             return False
         unmoved = self._unmoved_by(rid)
         self.reserved[rid] = pages
         self._unmoved += self._unmoved_by(rid) - unmoved
-        self._keep_free(0)
         return True
+
+    def free_reserved(self) -> None:
+        """Evict cached pages until every page set aside is free. Above one rank, each rank has to call it at the same
+        point of the moves rank 0 sends, or their caches come to differ."""
+        self._keep_free(0)
 
     def shrink(self, rid: str, pages: int) -> None:
         """Set ``pages`` aside for ``rid`` in place of the more that was set aside for it. Less room needs no check."""

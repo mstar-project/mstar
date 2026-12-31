@@ -2369,6 +2369,53 @@ def test_a_reservation_another_resource_undoes_never_reaches_the_followers(monke
     assert _counts(follower) == _counts(leader), "the follower didn't grow o's allotment"
 
 
+@pytest.mark.parametrize("host_pages", [4, 1], ids=["the host has room", "the host has none"])
+def test_a_request_another_resource_refuses_leaves_the_host_cache_and_its_class_alone(monkeypatch, host_pages):
+    """Only the host can free o, so the KV cache sets host room aside for it, or guarantees it when there is none.
+    Another resource of the node then refuses o. Rank 0 had already evicted cached host pages for it, or guaranteed
+    it, and no move told the followers about the eviction."""
+    (leader, lead), (follower, follow) = _pool_rank(monkeypatch, 0), _pool_rank(monkeypatch, 1)
+    keys = [bytes([i]) * 32 for i in range(host_pages)]
+    for kv in (leader, follower):
+        kv._cpu_pool = host._HostPool(host_pages)
+        cached = kv._cpu_pool.arena.acquire(host_pages)
+        kv._cpu_pool.index.insert_run(keys, cached, None)
+        kv._cpu_pool.arena.release(cached)
+    full = _Full()
+    lead._runner = StepRunner({"kv": leader, "zz": full}, node_resources={NODE: ["kv", "zz"]})
+    full.refuses = True
+    _ingest((leader, follower), "o", 2, arrival=0, rebuildable=False)
+
+    assert not _admits(leader, "o") and not lead.take_resident_delta()
+    assert len(leader._cpu_pool.index.pages_for(keys)) == host_pages, "rank 0 evicted pages the followers still hold"
+    assert "o" not in leader.pool.guaranteed and leader._cpu_pool.guaranteed == 0, "o was never admitted"
+
+    full.refuses = False
+    assert _returns(leader, "o")
+    delta = lead.take_resident_delta()
+    assert delta.kinds == ([MoveKind.RESERVE] if host_pages == 4 else [MoveKind.GUARANTEE, MoveKind.RESERVE])
+    assert follow.apply_resident_delta(delta, _rebuilds_none)
+    assert follower._cpu_pool.index.pages_for(keys) == leader._cpu_pool.index.pages_for(keys)
+    assert _counts(follower) == _counts(leader) and follower._cpu_pool.reserved == leader._cpu_pool.reserved
+    assert follower.pool.guaranteed == leader.pool.guaranteed
+
+
+def test_a_follower_knows_which_requests_passed_the_first_one(monkeypatch):
+    """A passer reserves its growth too. The follower counted that growth as pages p might still ask for."""
+    (leader, lead), (follower, follow) = _pool_rank(monkeypatch, 0), _pool_rank(monkeypatch, 1)
+    _ingest((leader, follower), "r", 4, arrival=0)
+    _ingest((leader, follower), "head", 9, arrival=1)
+    _ingest((leader, follower), "p", 1, arrival=2)
+    assert _admits(leader, "r") and not _admits(leader, "head") and _admits(leader, "p")
+
+    delta = lead.take_resident_delta()
+    assert delta.kinds == [MoveKind.RESERVE, MoveKind.RESERVE_PAST]
+    assert follow.apply_resident_delta(delta, _rebuilds_none)
+
+    assert _counts(follower) == _counts(leader)
+    assert follower.admission.allotted_for("p") == leader.admission.allotted_for("p")
+
+
 class _Forgets(_KeepsIds):
     """Records the requests whose ids it gives back, each refused a rebuild in ``refused``."""
 
