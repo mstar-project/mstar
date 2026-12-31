@@ -3,8 +3,9 @@ import math
 import os
 import threading
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -56,6 +57,7 @@ from mstar.engine.resources.kv.plan import (
     group_by_plan_label,
 )
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
+from mstar.engine.resources.kv.state_pages import StatePages
 from mstar.engine.resources.kv.transfer import KVTransferInfo, KVTransferManager, TransferEngineInfo
 from mstar.engine.resources.step import (
     ADMIT_OK,
@@ -83,7 +85,6 @@ from mstar.utils.profiler import PhaseLaps
 if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.resident import KVResidentTables
-    from mstar.engine.resources.recurrent.pool import RecurrentStatePool
     from mstar.engine.resources.resident import (
         CapturedResidentStep,
         ResidentPlan,
@@ -100,6 +101,10 @@ request_log = logging.getLogger(REQUEST_LOGGER)
 # request after each admit, commit, reset and remove, and after each change to
 # an admitted request's pages.
 _DEBUG_ASSERTS = os.environ.get("MSTAR_KV_DEBUG_ASSERTS", "0") == "1"
+
+# Off by default: fills the pages of every grant with NaN and waits for it, to
+# find a place that `clear_grants` misses.
+_POISON_PAGES = os.environ.get("MSTAR_KV_POISON_FREE_PAGES", "0") == "1"
 
 
 class RoomMark(NamedTuple):
@@ -427,7 +432,8 @@ class Allotment:
     the pages of ``remaining`` a guaranteed request took back from borrowers, which it writes first and lends no
     more, and ``lends`` is its share of `KVManager._borrowable`: the rest of ``remaining`` for a guaranteed
     request in a pool whose requests the worker moves (`KVManager.moves`), and none otherwise. `KVManager._count`
-    sets all three."""
+    sets all three. ``for_state`` counts the pages of it that stand for a recurrent state the request holds until its
+    prefill loads it (`StatePages.hold`)."""
     pages: int
     next_pages: int = 0
     remaining: int = 0
@@ -441,6 +447,7 @@ class Allotment:
     grown_took: int = 0
     taken_back: int = 0
     lends: int = 0
+    for_state: int = 0
 
 
 class Dropped(NamedTuple):
@@ -675,7 +682,7 @@ class KVManager(AttentionResource):
         # the cache is sized off the placement, and off the head counts `build` sharded
         placement = cfg.place(joint_comm_group, name)
         if joint_comm_group is not None:
-            tp_cache = joint_comm_group.world_size > 1 and cfg.prefix_cache and cfg.prefix_cache_tp
+            tp_cache = joint_comm_group.world_size > 1 and cfg.prefix_cache and cfg.shut_over_ranks is None
             if tp_cache and cfg.cpu_offload_pages > 0:
                 raise ValueError(
                     f"KV {name}: prefix_cache_tp can't be combined with cpu_offload_pages="
@@ -826,8 +833,8 @@ class KVManager(AttentionResource):
         # `_ended` holds the requests whose reply ended, which take no more pages.
         # `_changes` moves whenever an allotment's counts or a request's class change, and `_reclaim` holds the last
         #   `_reclaimable` with the arena's, the pool's and the index's counts it was walked at.
-        # `_snapshots` holds the pools that restore a hit's recurrent state. A prefill hit counts only as far as they
-        #   restore it.
+        # `_states` holds the recurrent state saved in this pool's pages, by recurrent pool. A prefill hit counts only
+        #   as far as each restores it.
         # `_footprints` holds each request's `_footprint` as it was at intake.
         # `_kept` counts the room kept for `_keeper`, a waiting request that isn't a passer, up to what it asks for:
         #   the pages passers freed while it waited, and the pages moves made for it freed before they covered it.
@@ -851,7 +858,7 @@ class KVManager(AttentionResource):
         self._ended: set[str] = set()
         self._changes = 0
         self._reclaim: tuple[tuple, int] | None = None
-        self._snapshots: list["RecurrentStatePool"] = []
+        self._states: dict[str, StatePages] = {}
         self._footprints: dict[str, int] = {}
         self._kept = 0
         self._keeper: str | None = None
@@ -948,7 +955,7 @@ class KVManager(AttentionResource):
         if not self.config.grows_at_boot:
             return 0
         held = self.kv_cache.nbytes + sum(planes.nbytes for planes in self.kv_cache.aux.values())
-        return held // self.config.num_units * self.config.sequence_units
+        return held // self.config.num_units * self.config.running_units
 
     def grow(self, sequences: float) -> None:
         """Reopen the pool with new storage, at the fewest pages any rank of the instance has room for."""
@@ -956,7 +963,7 @@ class KVManager(AttentionResource):
         if not cfg.grows_at_boot:
             return
         # `pages_of` rounds down, and the pool opened with a page count rounded up
-        num_pages = max(cfg.max_num_pages, cfg.pages_of(cfg.num_units + int(sequences * cfg.sequence_units)))
+        num_pages = max(cfg.max_num_pages, cfg.pages_of(cfg.num_units + int(sequences * cfg.running_units)))
         if self._comm_group is not None:
             [num_pages] = self._comm_group.agree([num_pages])
         with self._lock:
@@ -974,7 +981,7 @@ class KVManager(AttentionResource):
                 self._open_index()
         logger.info(
             "KV %s: %d pages, %.2f GiB, or %d sequences of %d tokens", self.name, num_pages,
-            self.kv_cache.nbytes / 2**30, cfg.request_pages // cfg.sequence_units, cfg.max_seq_len,
+            self.kv_cache.nbytes / 2**30, cfg.request_pages // cfg.running_units, cfg.max_seq_len,
         )
 
     @classmethod
@@ -1128,6 +1135,7 @@ class KVManager(AttentionResource):
 
     def close_prefix_cache(self) -> None:
         self._index = None
+        self._states.clear()
 
     @property
     def hit_unit(self) -> int:
@@ -1174,12 +1182,11 @@ class KVManager(AttentionResource):
             prompt = None if rid in self._dropped else sum(span.length for span in chain.spans)
             self._check_positions(step, chain.spans[cursor.done], graph_walk, inputs)
             cursor.custom_positions = inputs.custom_pos_ids is not None
-            if sum(span.length for span in step) != inputs.input_seq_len:
-                self._drop_layout(rid, label, stream, (
-                    f"{graph_walk} writes {inputs.input_seq_len} slots where its "
-                    f"layout's span {cursor.done} has {chain.spans[cursor.done].walk} "
-                    f"write {sum(span.length for span in step)}"
-                ))
+            if disagreement := self._disagreement(stream, graph_walk, inputs):
+                # above one rank, rank 0 also asks as it measures the prompt, so the step drops the layout on every
+                # rank (`apply_cached_prefix`)
+                if self._world_size == 1:
+                    self._drop_layout(rid, label, stream, disagreement)
                 return self._answer(label, cursor, step, 0, prompt)
             if stream.converted:
                 return self._answer(label, cursor, step, stream.stored_len, prompt)
@@ -1225,10 +1232,9 @@ class KVManager(AttentionResource):
                 if self._world_size == 1:
                     # above one rank the owner counts `link` reads can differ between ranks
                     self._index.link(matched[0])
-                # If an image ends inside the next page, look up its cached partial page. Not with windows: the
-                # hit would end inside a page of each window group too.
+                # If an image ends inside the next page, look up its cached partial page.
                 bound = total if dropped is None else min(total, limit * self.config.tokens_per_page)
-                image_end = None if self._windows else self._image_end(ends, held, bound)
+                image_end = self._image_end(ends, held, bound)
                 image_page = copy_page = None
                 if image_end is not None:
                     end, key = image_end
@@ -1272,7 +1278,10 @@ class KVManager(AttentionResource):
         return page_names(keys, total, self.config.tokens_per_page, self.config.lookahead)
 
     def _image_end(self, ends: list[tuple[int, bytes]], held: int, total: int) -> tuple[int, bytes] | None:
-        """The last image in ``ends`` that finishes inside the page after ``held`` slots, if any."""
+        """The last image in ``ends`` that finishes inside the page after ``held`` slots, if any. None with windows,
+        where the hit would end inside a page of each window group too, and with saved states, which end on pages."""
+        if self._windows or self._states:
+            return None
         for end, key in reversed(ends):
             if held < end < min(held + self.config.tokens_per_page, total):
                 return end, key
@@ -1355,11 +1364,11 @@ class KVManager(AttentionResource):
 
     def _match_capped(self, rooted: list[bytes], limit: int) -> tuple[int, list[list[int]]]:
         """The longest boundary within the first ``limit`` of ``rooted``'s pages that both the KV index
-        (including every window group) and every bound snapshot pool can serve."""
+        (including every window group) and every pool's saved state (`_states`) can serve."""
         end, groups = self._match(rooted, limit)
-        while end and self._snapshots:
+        while end and self._states:
             pages = len(groups[0])
-            cap = min(pool.restorable(rooted[:pages]) for pool in self._snapshots)
+            cap = min(states.longest(rooted[:pages]) for states in self._states.values())
             if cap >= pages:
                 break
             end, groups = self._match(rooted, cap)
@@ -1589,8 +1598,24 @@ class KVManager(AttentionResource):
         with self._lock:
             stream = self._streams.get(rid, {}).get(self._keyed_label(rid, node_name, graph_walk))
             if stream is not None and stream.span_cursor is not None and not stream.span_cursor.done:
-                self._release_lease(rid, stream)
-                self._recount(rid)
+                with self.giving_back(rid):
+                    self._release_lease(rid, stream)
+
+    @contextmanager
+    def giving_back(self, rid: str) -> Iterator[None]:
+        """Above one rank, for giving back what ``rid`` leased for a step that won't run it. Rank 0 can lease a prefix
+        and give it back before any other rank has held it, and the allotment gives up the pages that another request
+        holds by now. Rank 0 journals that change, and the other ranks take it from the journal alone."""
+        with self._lock:
+            allotment = self._allotments.get(rid)
+            pages = 0 if allotment is None else allotment.pages
+            yield
+            if allotment is not None and allotment.pages != pages:
+                if self.journal is not None:
+                    self.journal(MoveKind.ALLOT, rid, allotment.pages - pages)
+                else:
+                    allotment.pages = pages
+            self._recount(rid)
 
     def page_trail(self) -> tuple[int, ...] | None:
         """The arena's trail when it keeps one, then, when it carries the counts, the requests holding an allotment,
@@ -1638,6 +1663,20 @@ class KVManager(AttentionResource):
         # Otherwise a partly held step doesn't move the position: its walk still runs and advances it.
         cursor.probed = cursor.done
         return CachedPrefix(label, tokens, position, cursor.consumed, prompt)
+
+    @staticmethod
+    def _disagreement(stream: CacheStream, graph_walk: str, inputs) -> str | None:
+        """How the walk's length differs from the one its layout gives, if it does."""
+        chain, cursor = stream.chain, stream.span_cursor
+        if chain is None or cursor.done >= len(chain.spans):
+            return None
+        length = sum(span.length for span in cursor.next_step(graph_walk))
+        if length == inputs.input_seq_len:
+            return None
+        return (
+            f"{graph_walk} writes {inputs.input_seq_len} slots where its layout's span {cursor.done} has "
+            f"{chain.spans[cursor.done].walk} write {length}"
+        )
 
     def _drop_layout(
         self, rid: str, label: str, stream: CacheStream, disagreement: str,
@@ -1694,7 +1733,13 @@ class KVManager(AttentionResource):
                         cursor.next_step(graph_walk), chain.spans[cursor.done], graph_walk, inputs,
                     )
             stream = self._streams.get(rid, {}).get(label)
-            if stream is None or stream.lease is None or stream.stored_len:
+            if stream is None:
+                return
+            if self._world_size > 1 and prefix is not None:
+                if disagreement := self._disagreement(stream, graph_walk, inputs):
+                    self._drop_layout(rid, label, stream, disagreement)
+                    return
+            if stream.lease is None or stream.stored_len:
                 return
             if prefix is None:
                 self._drop_layout(rid, label, stream, f"{graph_walk} writes unprobed")
@@ -1875,7 +1920,7 @@ class KVManager(AttentionResource):
         self.kv_cache.copy_slots(stream.page_indices[page], copy[0], end % self.config.tokens_per_page)
         self._index.insert(rooted, copy[0], parent)
         if self._host_writes is not None:
-            self._host_writes.add_image_end(rooted)
+            self._host_writes.keep_off_host(rooted)
         # drop our reference, so the index is the page's one owner and can evict it
         self._arena.release(copy)
 
@@ -1988,9 +2033,35 @@ class KVManager(AttentionResource):
         with self._lock:
             return self._keyed_label(rid, node_name, graph_walk)
 
-    def bind_snapshots(self, pool: "RecurrentStatePool") -> None:
-        """Count a prefill hit only as far as ``pool`` restores the recurrent state under it."""
-        self._snapshots.append(pool)
+    def keep_states(self, name: str, rows: Sequence[torch.Tensor]) -> StatePages:
+        """Keep the saved states of the recurrent pool ``name`` in this pool's pages. A prefill hit then counts only
+        as far as they restore the state under it. ``rows`` are one state's tensors."""
+        states = self._states[name] = StatePages(self, name, rows)
+        return states
+
+    def unowed_pages(self) -> int:
+        """The free and evictable pages that no request is owed or kept."""
+        return self._room() - self._kept
+
+    def spare_allotment(self, rid: str, hit: int) -> int:
+        """The pages of ``rid``'s allotment past the ones it has yet to write after a hit of ``hit`` pages, which
+        `_hit_discount` left in it for the recurrent state at the hit's end. Caller holds the lock."""
+        allotment = self._allotments.get(rid)
+        if allotment is None or rid in self._guaranteed:
+            return 0
+        if rid in self._dropped:
+            writes = self._dropped[rid].returns
+        else:
+            writes = self._footprint(rid) if allotment.passed else allotment.asks_again
+        remaining, written = allotment.remaining, 0
+        for stream in self._streams[rid].values():
+            written += len(stream.pages())
+            if stream.lease is not None:
+                # the runner cuts the lease to the hit
+                past = stream.lease.groups[0][hit:]
+                remaining += sum(page not in stream.lent for page in past)
+                written += sum(map(len, stream.lease.groups)) - len(past)
+        return max(0, remaining - max(0, writes - written))
 
     def keyed_walks(self, label: str) -> frozenset[str]:
         """The walks whose writes under ``label`` the prefix cache keys."""
@@ -3902,6 +3973,21 @@ class KVManager(AttentionResource):
                     self._apply_fork(rid, from_label, to_label)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
+            if _POISON_PAGES and self._clears_grants and not ctx.capture:
+                self._assert_ends_clear(step, ctx)
+
+    def _assert_ends_clear(self, step: KVStep, ctx: StepContext) -> None:
+        """The step showed no row what an earlier owner left past its end (`clear_grants`)."""
+        for segment in step.segments:
+            stream = self._streams.get(segment.request_id, {}).get(segment.label)
+            if stream is None or self._sinks(ctx, step.sink, segment):
+                continue
+            page, end = divmod(stream.stored_len, self.config.tokens_per_page)
+            if end and self.kv_cache.holds_poison(stream.page_indices[page], end):
+                raise AssertionError(
+                    f"KV {self.name}: {segment.request_id}/{segment.label} ends at token {end} of page "
+                    f"{stream.page_indices[page]}, and the pool never cleared what follows"
+                )
 
     def _assert_layout(
         self, segment: Segment, stream: CacheStream, touched: list[tuple[int, int]], ctx: StepContext,
@@ -4108,6 +4194,12 @@ class KVManager(AttentionResource):
     @property
     def supports_eviction(self):
         return self._cpu_pool is not None
+
+    @property
+    def frees_at_commit(self) -> bool:
+        # Pages that left a window or a layout's retention (`_apply_retention`). A cache hit names its pages, so
+        # with the prefix cache open every rank has to hand out the same ones.
+        return self._world_size > 1 and self._index is not None and bool(self._windows or self._retentions)
 
     supports_drop = True
 
@@ -4989,6 +5081,9 @@ class KVManager(AttentionResource):
             copying = Counter(page for copy in self._host_copies for page in copy.pages)
             for page, n in copying.items():
                 refs[page] = refs.get(page, 0) + n
+            for states in self._states.values():
+                for _, page in states.held:
+                    refs[page] = refs.get(page, 0) + 1
 
             counts = dict(zip(owned, arena.owners_of(owned), strict=True))
             assert counts == refs, (
@@ -5017,7 +5112,15 @@ class KVManager(AttentionResource):
 
             unused = borrowable = 0
             for rid, allotment in self._allotments.items():
-                held = 0
+                charged = sum(
+                    hold.charged for states in self._states.values() for (holder, _), hold in states.held.items()
+                    if holder == rid and not hold.lent
+                )
+                assert allotment.for_state == charged, (
+                    f"{rid}'s leases charged it {charged} pages for the states it holds, but its allotment counts "
+                    f"{allotment.for_state}"
+                )
+                held = allotment.for_state
                 for label, stream in self._streams[rid].items():
                     pages = [*stream.pages(), *stream.leased(), *(stream.hold or ())]
                     stale = stream.lent - set(pages)
@@ -5501,10 +5604,11 @@ class KVManager(AttentionResource):
         self._recount(rid)
 
     def grew_since(self, mark: RoomMark | PassMark) -> bool:
-        """A newly filed page can raise a waiting request's hit, and a hit page another request
-        takes from the evictable set comes out of that request's allotment, not this one's. Neither
-        moves the room, so the index counts both. The counts only rise, so two changes between passes
-        can't cancel out. A request that moves admitted (`_settle`) asks for nothing more."""
+        """A newly filed page can raise a waiting request's hit, a hit page another request
+        takes from the evictable set comes out of that request's allotment, not this one's, and a
+        recurrent state that is evicted is no longer asked for. None of these moves the room, so the
+        index counts them. The counts only rise, so two changes between passes can't cancel out. A
+        request that moves admitted (`_settle`) asks for nothing more."""
         if not _DEBUG_ASSERTS:
             return self._grew_since(mark)
         # under the lock, so a page freed on the GPU thread between the two reads can't trip it
@@ -5642,24 +5746,34 @@ class KVManager(AttentionResource):
     def _lent_hits(self, rid: str, dropped: Dropped) -> int:
         """The first group's pages of dropped ``rid``'s prompt that another request holds, up to the lease its
         rebuild's probe can take (`_lease`, `_leased`). They can't be evicted, so the probe takes them for nothing,
-        as a prompt's does (`_hit`)."""
+        as a prompt's does (`_hit`). A recurrent state at their end is counted against them (`_hit_discount`)."""
         if self._index is None:
             return 0
         pages = max(dropped.held - 1, 0) // self.config.tokens_per_page
-        evictable = self._index.evictable()
         return sum(
-            page not in evictable
+            self._hit_discount(
+                dropped.returns, rooted, self._match_capped(rooted, min(stream.chain.keyed_pages, pages))[1][0],
+            )
             for stream in self._streams[rid].values()
-            if stream.chain is not None and stream.chain.rooted is not None
-            for page in self._match_capped(stream.chain.rooted, min(stream.chain.keyed_pages, pages))[1][0]
+            if stream.chain is not None and (rooted := stream.chain.rooted) is not None
         )
 
+    def _hit_discount(self, asked: int, keys: list[bytes], pages: list[int]) -> int:
+        """The pages a prefill hit on ``pages``, the first of a prompt with ``keys``, takes off what the request
+        asks for: those another request holds, less the recurrent state at the hit's end, which the request holds
+        until it has loaded it. A state counts even while another request holds it, since that request lets go as
+        soon as it has loaded the state. The result can be below 0, though never so far that a request asking for
+        ``asked`` pages could no longer fit the pool."""
+        evictable = self._index.evictable()
+        lent = sum(page not in evictable for page in pages)
+        states = [states.find(keys[len(pages) - 1]) for states in self._states.values()] if pages else []
+        for_state = sum(len(state) for state in states if state)
+        return lent - min(for_state, max(0, self.config.request_pages - asked + lent))
+
     def _index_counts(self) -> tuple[int, int]:
-        """The pages the index has ever filed with the snapshots ever filed under its keys, and the pages
-        requests have ever taken out of its evictable set."""
-        if self._index is None:
-            return 0, 0
-        return self._index.filed + sum(pool.filed for pool in self._snapshots), self._index.taken
+        """The pages the index has ever filed, and the pages requests have ever taken out of its evictable set plus
+        the recurrent states it has evicted."""
+        return (0, 0) if self._index is None else (self._index.filed, self._index.taken)
 
     # Preemption
 
@@ -5896,12 +6010,15 @@ class KVManager(AttentionResource):
         """Whether a move can take ``rid`` as soon as it is chosen: no step or read is in flight on its pages, it isn't
         dropped with a rebuild still to land, since the rebuild runs on its allotment, and it isn't guaranteed, unless
         it waits holding its allotment with no page written, when moving it only undoes its admission. ``rid``
-        also stays while it holds a lease, until a walk's admit takes the lease over. The probe that took the lease
+        also stays while it holds a lease, until a walk's admit takes the lease over, and while it holds a recurrent
+        state it hasn't loaded, which would keep the KV under it from eviction. The probe that took the lease
         moved the position counter, which a smaller hit after a move couldn't move back, and a walk the cache served
         keeps its KV only in the lease. Nor does a move take it while it holds a verify step's correction not due
         yet: its length waits for a step still to commit, and applying the correction early on rank 0 alone would
         set its TP followers' plans apart."""
         if rid in self._guaranteed and not (rid in self._stalled and self._unwritten(rid)):
+            return False
+        if any(states.holds(rid) for states in self._states.values()):
             return False
         return rid not in self._dropped and self._deferred.settled(rid) and not any(
             stream.step_in_flight or stream.read_pending or stream.lease is not None
@@ -6085,7 +6202,11 @@ class KVManager(AttentionResource):
                 else:
                     self._flip(rid, count)
             elif kind == MoveKind.ALLOT:
-                self._claim(rid, count)
+                if count > 0:
+                    self._claim(rid, count)
+                else:
+                    self._allotments[rid].pages += count
+                    self._recount(rid)
             elif kind == MoveKind.WAIT:
                 if rid not in self._allotments:
                     raise RuntimeError(
@@ -6099,7 +6220,7 @@ class KVManager(AttentionResource):
         """How many whole pages ``rid``'s streams will take from the index, and how many of the
         pages they take are evictable. A stream to be read in takes what `_take_local_match`
         would match, and a stream to be prefilled what the probe would, up to the newest
-        recurrent snapshot under it.
+        recurrent state under it, whose pages count too (`_hit_discount`).
 
         The engine doesn't probe a walk that writes two labels from one input, since a probe can cut
         only one label's input.
@@ -6128,10 +6249,10 @@ class KVManager(AttentionResource):
                 # first group's count.
                 pages = self._match_capped(chain.rooted, self._takeable(chain.rooted))[1][0]
                 whole += len(pages)
+                charged += len(pages) - self._hit_discount(self._asks[rid], chain.rooted, pages)
                 total = sum(span.length for span in chain.spans)
-                image_end = None if self._windows else self._image_end(chain.rooted_ends, len(pages) * page_size, total)
-                if image_end is not None:
-                    pages = pages + self._index.pages_for([image_end[1]])
+                image_end = self._image_end(chain.rooted_ends, len(pages) * page_size, total)
+                pages = [] if image_end is None else self._index.pages_for([image_end[1]])
             else:
                 continue
             charged += sum(1 for page in pages if page in evictable)
@@ -6284,10 +6405,11 @@ class KVManager(AttentionResource):
                 self._recount(rid)
 
     def _held(self, rid: str) -> int:
+        allotment = self._allotments.get(rid)
         return sum(
             len(stream.pages()) + len(stream.leased()) + len(stream.hold or ()) - len(stream.lent)
             for stream in self._streams.get(rid, {}).values()
-        )
+        ) + (0 if allotment is None else allotment.for_state)
 
     def _check_ready(
         self, rid: str, label: str
@@ -6479,20 +6601,26 @@ class KVManager(AttentionResource):
         stage it throws away, which a follower may never have planned."""
         if past and self._counts and past > self._room_for(rid):
             return None
-        pages = self._arena.acquire(n)
+        pages = self._acquire(n)
         if undoable:
             return pages
         if pages is None and self._index is not None:
             # cached pages are the only ones that can be given back
             # without failing a request that is already running
             self._evict(n - self._arena.num_free)
-            pages = self._arena.acquire(n)
+            pages = self._acquire(n)
         if pages is None and self._counts:
             raise RuntimeError(
                 f"KV {self.name}: {rid}/{label} could not take {n} pages that its allotment and the room "
                 f"covered, so the allotments count pages the pool can't reach: {self._arena.num_free} free, "
                 f"{len(self._index.evictable()) if self._index else 0} evictable, {self._unused} allotted but unused"
             )
+        return pages
+
+    def _acquire(self, n: int) -> list[int] | None:
+        pages = self._arena.acquire(n)
+        if _POISON_PAGES and pages:
+            self.kv_cache.poison(pages)
         return pages
 
     def _assert_scratch(self, step: KVStep, ctx: StepContext) -> None:

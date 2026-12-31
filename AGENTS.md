@@ -159,7 +159,7 @@ The failure mode that actually happens: a readiness scan, admission check, captu
 
 Review any new early return, `continue`, or exception path in worker and engine loops against this. A hang is much more expensive to debug than an error.
 
-Lockstep is also about **when** something is run, not only whether. The main thread runs ahead of the GPU thread within a single step (invariant 7), so "one step in flight" does not mean "that step has admitted": admit is on the GPU thread while the main thread is already applying teardowns and scanning readiness, both of which move the state admit reads. A rank can then admit a step in a window that exists only between two of its own state changes, and a rank replaying those changes in order admits the same step from a different state. Every mutation of replicated state has to land before the step is broadcast or after that step has admitted, never between.
+Lockstep is also about **when** something is run, not only whether. The main thread runs ahead of the GPU thread within a single step (invariant 7), so "one step in flight" does not mean "that step has admitted": admit is on the GPU thread while the main thread is already applying teardowns and scanning readiness, both of which move the state admit reads. A rank can then admit a step in a window that exists only between two of its own state changes, and a rank replaying those changes in order admits the same step from a different state. Every mutation of replicated state has to land before the step is broadcast or after that step has admitted, never between. Where a commit frees pages (`Resource.frees_at_commit`), it has to land after the commit too.
 
 **Replicating a decision the other ranks can't derive.** For instance, with KV cache eviction, the victim comes from stamps each rank's scheduler keeps for itself, so the ranks could pick different victims if left to their own devices. One rank decides and the others replay its decisions, which puts four requirements on the journal.
 
@@ -216,12 +216,13 @@ Run `python -m pytest mstar_sim/audits` after a FlashInfer bump or changes to fu
 
 ### Running the CPU suite
 
-It takes 4 to 5 minutes on 8 CPUs from a local disk; CI splits it over two 4-CPU runners, about 5 minutes each. If it is taking much longer, something is wrong; don't wait it out.
+It takes 4 to 5 minutes on 8 CPUs from a local disk; CI splits it over four 4-CPU runners. If it is taking much longer, something is wrong; don't wait it out.
 
 - **Run it from a local disk.** The same code on the same 8 CPUs took 4:15 from a local disk and 16:23 from a network volume, where file metadata calls were about 23x slower. The volume also added 9 failures, several at the per-test limit, in `test_tp_read_check.py`, `test_tp_read_failure_acceptance.py`, `test_shm_shutdown_cleanup.py` and `test_transport_microbench.py`. They read like transport bugs. If your checkout is on a network volume, make a worktree on local disk and run from there.
 - **While iterating, run the modules your change touches.** Save the full suite for a commit you intend to push.
 - **Keep the per-test limit.** `--timeout=120` (`pytest-timeout`) names a stuck test instead of letting it hold the run; CI's slowest test is about 85 s.
 - **Match CI's environment.** A visible GPU sends tests that check for one onto it.
+- **Don't generate code to test something else.** `torch.compile` on a CPU tensor builds C++, 20 to 40 s a graph. A test of graph breaks, recompiles or guards passes `backend="eager"`. A test over several ranks runs its body with `run_gloo` ([test/modular/_gloo_pool.py](test/modular/_gloo_pool.py)), which keeps the rank processes between tests.
 
 The CPU suites build a graph runtime and the Rust communicator, so they need the Rust extension: `maturin develop --release -m rust/Cargo.toml` once in a checkout.
 

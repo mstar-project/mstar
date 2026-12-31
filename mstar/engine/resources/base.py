@@ -195,11 +195,13 @@ class CachedLease:
 @dataclass(slots=True)
 class CachedSnapshot(CachedLease):
     """Rank 0's lease of the recurrent state under a stream's cached prefix, which a TP follower takes as given:
-    the snapshot ``slot`` (None where none fits), the ``tokens`` it restores and the KV cache's ``hit`` it was cut
-    from."""
-    slot: int | None
+    the KV ``pages`` that hold it (None where none fits), the ``tokens`` it restores, the KV cache's ``hit`` it was
+    cut from, and what the lease costs the request (``charged`` and ``lent``, as in `StateHold`)."""
+    pages: list[int] | None
     tokens: int
     hit: int
+    charged: int = 0
+    lent: bool = False
 
 
 class Residency(IntEnum):
@@ -727,6 +729,12 @@ class Resource(ResidentHooks, ABC):
     def supports_eviction(self):
         return False
 
+    @property
+    def frees_at_commit(self) -> bool:
+        """Whether a commit frees pages in a pool whose ranks have to free theirs in the same order. The worker
+        then waits for a step's commit before it moves any page itself, as it does for a removed request."""
+        return False
+
     # Whether `drop` discards every piece of a request's state here that a rebuild from its token ids
     # writes again, so the rebuild never runs over stale state. A node with a rebuild policy needs it of
     # every resource it holds (`Engine.load_model`).
@@ -860,7 +868,7 @@ class AttentionResource(Resource):
         if self._workspace is None or self._kv_config is None or not self._kv_config.grows_at_boot:
             return 0
         # a row can name every page of the pool, an int32 each
-        return 4 * self._workspace.page_list_rows * self._kv_config.sequence_units
+        return 4 * self._workspace.page_list_rows * self._kv_config.running_units
 
     @property
     def default_label(self) -> str:

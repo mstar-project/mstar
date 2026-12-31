@@ -160,7 +160,7 @@ class KDAManager(LinearAttnManager):
         # k of the pool's speculative blocks: a verify block spans up to k + 1 tokens
         self.speculative_tokens = speculative_tokens
 
-        # the pool, whose snapshot slots a prefill fills (`bind_dependencies`)
+        # the pool, which lends a prefill the slots it writes snapshots to (`bind_dependencies`)
         self._pool: RecurrentStatePool | None = None
         # per (bucket, slot, label): a captured graph reads its layout here
         self._cg_layout: dict[CGSlotKey, torch.Tensor] = {}

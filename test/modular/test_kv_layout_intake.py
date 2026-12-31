@@ -198,13 +198,19 @@ class _NamesNoCheckpoint(_Model):
 
 @pytest.mark.parametrize("model,config,model_kwargs,keyed", [
     (_Model, {}, {}, True),
-    # replicas of two ranks: the pool keeps its cache closed (prefix_cache_tp is refused with replicas)
-    (_Model, {"node_groups": [{"node_names": ["llm", "talker"], "ranks": [0, 1, 2, 3], "tp_size": 2}]}, {}, False),
+    # replicas of two ranks: rank 0 of each decides its hits
+    (_Model, {"node_groups": [{"node_names": ["llm", "talker"], "ranks": [0, 1, 2, 3], "tp_size": 2}]}, {}, True),
+    # above one rank, prefill and decode on instances of their own: a page read from the other has no place in
+    # rank 0's order
+    (_Model, {"node_groups": [
+        {"node_names": ["llm", "talker"], "ranks": ranks, "tp_size": 2, "graph_walks": walks}
+        for ranks, walks in (([0, 1], ["prefill"]), ([2, 3], ["decode"]))
+    ]}, {}, False),
     # off, as the worker reads KVReqConfig.prefix_cache
     (_Model, {}, {"prefix_cache": 0}, False),
     # no checkpoint and no salt to root the cache in: the engine keeps it closed
     (_NamesNoCheckpoint, {}, {}, False),
-], ids=["keyed", "dp_tp", "prefix_cache_0", "no_checkpoint"])
+], ids=["keyed", "dp_tp", "prefill_apart_at_tp2", "prefix_cache_0", "no_checkpoint"])
 def test_a_prompt_is_keyed_only_where_its_cache_opens(model, config, model_kwargs, keyed):
     kwargs = _preprocess(model(), model_kwargs, **config)
     assert ("prefix_keys" in kwargs) == keyed

@@ -147,6 +147,8 @@ class GDNManager(LinearAttnManager):
     def bind_dependencies(self, resources: Mapping[str, Resource]) -> None:
         super().bind_dependencies(resources)
         self._pool = resources.get(self._pool_key)
+        if self._pool is not None:
+            self._pool.bind_snapshot_writer(buffered=True, chunk=self._kernels.chunk)
 
     # Step lifecycle
 
@@ -582,13 +584,12 @@ class GDNManager(LinearAttnManager):
         refusal = gdn_verify_refusal(self.state_dtype, self._world_size)
         if refusal is not None:
             return refusal
-        if self._pool is not None and self._pool.config.prefix_slots:
+        if self._pool is not None and self._pool.config.kv_cache is not None:
             # the settle's kept counts stay on the device, so nothing moves `SlotState.tokens` back to them. Left to
-            # the bind: the pool keeps snapshots only where the engine opens its prefix cache (`opening_prefix_caches`,
-            # over the built specs and the placement), and zeroes prefix_slots elsewhere
-            return (f"the pool keeps {self._pool.config.prefix_slots} prefix snapshots (prefix_slots), placed at each "
-                    "row's token count, and the pool's commit counts a verify step's whole block, rejected tokens "
-                    "included")
+            # the bind: the pool saves states only where the engine opens its prefix cache (`opening_prefix_caches`,
+            # over the built specs and the placement), and names no KV cache elsewhere
+            return ("the pool saves states for prefix reuse, placed at each row's token count, and the pool's commit "
+                    "counts a verify step's whole block, rejected tokens included")
         kernel_refusal = self._kernels.verify_refusal()
         if kernel_refusal is not None:
             return kernel_refusal

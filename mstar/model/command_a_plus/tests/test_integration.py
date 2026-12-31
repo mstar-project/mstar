@@ -291,6 +291,7 @@ class ModelIntegrationTests(unittest.TestCase):
         prompt = self.model.process_prompt("hello", ["text"], ["text"])
         tensors, metadata = prompt.new_input_tensors, prompt.metadata
         self.assertEqual(tensors["text_inputs"][0].tolist(), [2, 10, 11])
+        self.assertNotIn("image_inputs", tensors)
         layout = metadata["state_layout"]["kv_cache"]["main"]
         self.assertEqual([span.length for span in layout.spans], [3])
         self.assertEqual(layout.growth, (("decode_loop", 1),))
@@ -346,6 +347,7 @@ class ModelIntegrationTests(unittest.TestCase):
         ]}])
         tile = [image] * 4 + [line_break]
         self.assertEqual(result["text_inputs"][0].tolist(), [2, start, *tile * 2, end, 11, start, *tile, end])
+        self.assertEqual(result["image_inputs"], [])
         torch.testing.assert_close(result["pixel_values"], [t.to(torch.bfloat16) for t in tiles])
         (span,) = metadata["state_layout"]["kv_cache"]["main"].spans
         self.assertEqual((span.kind, span.walk, span.length), ("rows", "prefill_image", len(result["text_inputs"][0])))

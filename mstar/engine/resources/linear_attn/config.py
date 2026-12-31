@@ -151,7 +151,7 @@ class LinearAttnSpec(NodeResourceSpec):
                 "shard's exchange at auto, so its steps run copied"
             ]
         refusals = []
-        # A split step writes no prefix snapshots (`LinearAttnManager._plan_split`), so a pool that keeps them
+        # A split step writes no prefix snapshots (`LinearAttnManager._plan_split`), so a pool that saves them
         # where its KV cache opens over the node's ranks is refused here, before any worker starts, not at the
         # first keyed prompt long enough to split. Whether the model names its checkpoint isn't known here:
         # counted as named, as the cache opens for any model that does
@@ -159,10 +159,10 @@ class LinearAttnSpec(NodeResourceSpec):
         snapshots = specs[self.config.recurrent_state].keeps_prefix_cache(size, checkpoint_named=True)
         if snapshots and kv is not None and kv.keeps_prefix_cache(size, checkpoint_named=True):
             refusals.append(
-                f"{name}'s pool {self.config.recurrent_state!r} keeps prefix snapshots (prefix_slots) under KV "
-                f"{pool.kv_cache!r}'s prefix cache (prefix_cache_tp), and node {node!r} splits its steps over {sp} "
-                "SP ranks, which write none: set prefix_slots to 0, turn prefix_cache_tp off, or store its KV by "
-                "position (context_parallel) with its sequence shard's exchange at auto, so its steps run copied"
+                f"{name}'s pool {self.config.recurrent_state!r} saves states for KV {pool.kv_cache!r}'s prefix cache "
+                f"(prefix_cache_tp), and node {node!r} splits its steps over {sp} SP ranks, which save none: turn "
+                "prefix_cache_tp off, or store its KV by position (context_parallel) with its sequence shard's "
+                "exchange at auto, so its steps run copied"
             )
         if shard.axis == 1 or shard.stripe_pool is not None:
             how = "each row (axis 1)" if shard.axis == 1 else f"by KV {shard.stripe_pool!r}'s stored positions"
@@ -204,7 +204,7 @@ class LinearAttnSpec(NodeResourceSpec):
     @property
     def writes_prefix_snapshots(self) -> bool:
         # GDN's wrapper, KDA's kernels and Mamba-2's scan write the state at page boundaries
-        # into the pool's snapshot slots.
+        # into slots the pool lends them.
         return self.config.variant in (
             LinearAttnVariant.GDN,
             LinearAttnVariant.KDA,

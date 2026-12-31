@@ -19,7 +19,7 @@ and S the ``[K, V]`` fp32 state:
 Aqk, the solve, W, U) run per chunk, ``_kda_scan_kernel`` serially over each span's chunks with
 the state in place in its slot, and ``_kda_out_norm_kernel`` applies the output gate and norm.
 The bf16 rounding points follow ``kda_torch``. For prefix reuse the scan also stores the state
-and conv tail at up to two chunk ends per span (or the span's end) into the pool's snapshot slots.
+and conv tail at up to two chunk ends per span (or the span's end) into slots the pool lends.
 """
 from __future__ import annotations
 

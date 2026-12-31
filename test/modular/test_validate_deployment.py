@@ -621,24 +621,27 @@ def test_qwen3_5_on_sp_ranks_runs_with_its_kv_positions_placed_over_them(tp, pla
     assert _validate(model, path).worker_graphs
 
 
-@pytest.mark.parametrize("tp, placed, shard, prefix_cache, refused", [
-    (4, True, None, True, False), (2, True, {"exchange": "all_gather"}, True, True),
-    (1, False, {"exchange": "ulysses"}, True, True), (1, False, {"exchange": "ulysses"}, False, False),
-], ids=["copied", "all_gather", "ulysses", "ulysses_cache_off"])
+@pytest.mark.parametrize("tp, placed, shard, kv, refused", [
+    (4, True, None, {"prefix_cache_tp": True}, False),
+    (2, True, {"exchange": "all_gather"}, {"prefix_cache_tp": True}, True),
+    (1, False, {"exchange": "ulysses"}, {"prefix_cache_tp": True}, True),
+    (1, False, {"exchange": "ulysses"}, {"prefix_cache_tp": True, "prefix_cache": False}, False),
+    (1, False, {"exchange": "ulysses"}, {}, False),
+], ids=["copied", "all_gather", "ulysses", "ulysses_cache_off", "ulysses_by_default"])
 def test_qwen3_5_on_sp_ranks_keeps_prefix_snapshots_only_where_its_steps_run_copied(
-    tp, placed, shard, prefix_cache, refused, tmp_path, monkeypatch,
+    tp, placed, shard, kv, refused, tmp_path, monkeypatch,
 ):
     """A split step writes no prefix snapshots, so a node whose steps split, by position or by head, refuses a
     pool that keeps them under a cache open over its ranks (prefix_cache_tp), before any worker starts, rather
     than failing the first keyed prompt long enough to split. Where its steps run copied the pool keeps them,
-    and with the cache shut it keeps none to refuse."""
+    and with the cache shut, as it is by default where steps split, it keeps none to refuse."""
     model, path = _qwen3_5_on_two_sp_ranks(
         tp, placed, shard, tmp_path, monkeypatch,
-        kv={"prefix_cache_tp": True, "prefix_cache": prefix_cache}, state={"prefix_slots": 8},
+        kv=kv,
     )
     if refused:
-        _refused(model, path, r"linear attention 'linear_attn''s pool 'gdn_state' keeps prefix snapshots "
-                              r"\(prefix_slots\) .* node 'LLM' splits its steps over 2 SP ranks, which write none")
+        _refused(model, path, r"linear attention 'linear_attn''s pool 'gdn_state' saves states for KV 'kv_cache''s "
+                              r"prefix cache .* node 'LLM' splits its steps over 2 SP ranks, which save none")
         return
     assert _validate(model, path).worker_graphs
 
@@ -650,14 +653,14 @@ def _qwen3_5_on_two_sp_ranks(tp, placed, shard, tmp_path, monkeypatch, kv=None, 
     llm, = (group for group in config["node_groups"] if group["node_names"] == ["LLM"])
     llm.update(ranks=list(range(2 * tp)), tp_size=tp, sp_size=2)
     resources = config["resources"]
-    if placed:
-        resources["kv_cache"] = {"context_parallel": True}
+    # SP runs prompts whole, so the pool can't be sized at boot
+    resources["kv_cache"] = {"context_parallel": True} if placed else {}
     if shard is not None:
         resources["llm_shard"] = shard
         # its steps split, which AITER's GDN kernels (AUTO on a ROCm torch build) refuse
         resources["linear_attn"] = {"backend": "flashinfer"}
     if kv:
-        resources.setdefault("kv_cache", {}).update(kv)
+        resources["kv_cache"].update(kv)
     if state:
         resources["gdn_state"].update(state)
     path = tmp_path / "cfg.yaml"

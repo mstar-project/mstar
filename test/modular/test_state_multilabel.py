@@ -591,7 +591,7 @@ def test_a_recurrent_pool_holds_a_slot_for_each_label_of_each_request(monkeypatc
     """A request reserves a slot of a recurrent pool for each label it opens there, so a guided request takes two."""
     state = RecurrentStateConfig(num_layers=1, blocks={"h": RecurrentBlockConfig(shape=(4,), dtype=torch.float32)},
                                  max_slots=1 + 2 * 2, labels=("main", "uncond"))
-    monkeypatch.setattr("mstar.model.base.serving_resources",
+    monkeypatch.setattr("mstar.model.base.declared_resources",
                         lambda model, config: [RecurrentStateSpec(resource_key="state", nodes={"t3"}, config=state)])
     # the check asks the model what it declares and which nodes rebuild; this one has neither
     model = SimpleNamespace(rebuild_policies=dict, declare_state=list)
@@ -605,7 +605,7 @@ def test_two_streams_of_a_request_need_the_pages_of_both(monkeypatch):
     """Chatterbox's guided requests hold a main and an uncond stream on one pool."""
     pool = PagedKVConfig(num_layers=2, num_qo_heads=2, num_kv_heads=2, head_dim=8, max_seq_len=256,
                          page_size=64, max_num_pages=1 + 2 * 4)
-    monkeypatch.setattr("mstar.model.base.serving_resources",
+    monkeypatch.setattr("mstar.model.base.declared_resources",
                         lambda model, config: [KVSpec(resource_key="t3_kv", nodes={"t3"}, config=pool)])
     array = Array("t3_kv", nodes={"t3"}, layers=frozenset({0, 1}), entry=KVEntry(heads=2, head_dim=8), max_len=256,
                   labels=frozenset(LABELS), reads={"attn": Read(mask=Causal(), op=Attend(q_heads=2))})
@@ -631,7 +631,7 @@ def test_a_placed_pool_counts_the_ranks_of_the_node_groups_that_run_its_nodes(mo
     pool = PagedKVConfig(num_layers=2, num_kv_heads=1, head_dim=8, max_seq_len=64, max_num_pages=20, page_size=8,
                          context_parallel=True)
     pool.keep_window(8, (1,))
-    monkeypatch.setattr("mstar.model.base.serving_resources",
+    monkeypatch.setattr("mstar.model.base.declared_resources",
                         lambda model, config: [KVSpec(resource_key="kv", nodes={"llm"}, config=pool)])
     split = {"ranks": [0, 1], "sp_size": 2}
     config = {"max_concurrent_requests": 2, "node_groups": [{"node_names": ["llm"]}, {"node_names": ["vae"], **split}]}

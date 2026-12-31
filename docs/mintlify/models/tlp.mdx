@@ -43,7 +43,7 @@ The default config runs both nodes on one 80 GB GPU. Install the `tlp` extra (wh
 <DeployCommand extra="tlp" request="classify" checkpoints={[
   {"key": "tlp", "label": "Kumo-Labs-TLP", "anchor": "run-tlp", "weights": "https://huggingface.co/nvidia/Kumo-Labs-Tabular-Language-Predictor",
    "configs": [
-     {"file": "tlp.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Colocated tabular_encoder and LLM with 16-token KV pages and 64 Mamba-2 prefix snapshots."},
+     {"file": "tlp.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Colocated tabular_encoder and LLM with 16-token KV pages and room for 62 saved Mamba-2 states."},
      {"file": "tlp_llm.yaml", "gpus": 1, "name": "LLM only", "layout": "1 GPU", "use": "LLM node only for callers that batch KumoTabular externally and send verdict_embeds."},
      {"file": "tlp_disagg.yaml", "gpus": 2, "name": "Disaggregated", "layout": "2 GPUs", "use": "tabular_encoder on GPU 0 and LLM on GPU 1."}]}
 ]} />

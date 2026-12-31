@@ -1,10 +1,10 @@
-"""Inkling 2's NVFP4 and MXFP8 routed experts as the checkpoint requires them: the PyTorch reference of the activation
-quantization against an independent per-block oracle, the GEMMs' weight layout, the router, the devices the experts
-run on, the align op's skipped slots, and the ported vLLM expert path: on Blackwell vLLM's bits, within quantization
-noise of the reference, the same bits for a token alone and in any batch; on Hopper within noise of the reference on
-bf16 activations; on both padding tokens skipped, the dtypes the precision check finds after `finalize`, and under
-torch.compile and CUDA graphs. The loader and its recipe checks are `mstar/model/inkling2/tests/test_weight_loader.py`.
-"""
+"""The NVFP4 and MXFP8 routed experts of `mstar.utils.block_scaled_moe` as the checkpoint requires them: the PyTorch
+reference of the activation quantization against an independent per-block oracle, the GEMMs' weight layout, the router,
+the devices the experts run on, the align op's skipped slots, and the ported vLLM expert path: on Blackwell vLLM's
+bits, within quantization noise of the reference, the same bits for a token alone and in any batch; on Hopper within
+noise of the reference on bf16 activations; on both padding tokens skipped, the dtypes the precision check finds after
+`finalize`, and under torch.compile and CUDA graphs. The loader and its recipe checks are
+`mstar/model/inkling2/tests/test_weight_loader.py`."""
 from __future__ import annotations
 
 import hashlib
@@ -28,8 +28,8 @@ from torch import nn
 from mstar.engine.precision import NodePrecision, apply_loaded_precision, apply_precision, materialize
 from mstar.model.inkling2.components import experts as experts_module
 from mstar.model.inkling2.components.experts import Inkling2Experts, check_device
-from mstar.model.inkling2.ops.nvfp4_mxfp8 import check_expert_shapes, expert_layout
 from mstar.platforms import CudaPlatform, RocmPlatform, current_platform
+from mstar.utils.block_scaled_moe.nvfp4_mxfp8 import check_expert_shapes, expert_layout
 
 SOFTCAPS = (4.0, 25.0)
 ROUTE_SCALE = 8.0
@@ -261,7 +261,7 @@ def test_the_experts_run_on_blackwell_and_hopper_only(monkeypatch):
         check_device("cuda")
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
     _real_triton()
-    from mstar.model.inkling2.ops.experts import trtllm_bmm
+    from mstar.utils.block_scaled_moe import trtllm_bmm
 
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__="test"))
     monkeypatch.setattr(trtllm_bmm, "cubin_set", lambda: "wrong-set")

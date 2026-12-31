@@ -1756,10 +1756,11 @@ class Engine:
                     "KV %s: prefix cache on with cpu_offload_pages 0: a decode "
                     "step that finds nothing to evict holds its requests until "
                     "they time out. Set max_concurrent_requests to the pool's "
-                    "pages over the pages one request needs. cpu_offload_pages "
-                    "gives the worker a victim, but one that shares most of its "
-                    "prompt frees little",
+                    "pages over the pages one request needs%s",
                     key,
+                    # above one rank it would shut the cache
+                    ". cpu_offload_pages gives the worker a victim, but one that shares most of its prompt frees little"
+                    if instance_size(specs_by_key[key], instance) == 1 else "",
                 )
         # the nodes of a keyed walk that don't use the label's cache, such as an image
         # encoder. The KV computed from their output is cached under their input's digest.
@@ -1784,7 +1785,7 @@ class Engine:
             size = instance_size(spec, instance)
             nodes = ", ".join(sorted(spec.nodes))
             if not spec.keeps_prefix_cache(size, checkpoint_named=True):
-                logger.info("KV %s: prefix cache off at world size %d (prefix_cache_tp opts in)", key, size)
+                logger.info("KV %s: prefix cache off at world size %d: %s", key, size, spec.config.shut_over_ranks)
             elif not spec.keeps_prefix_cache(size, checkpoint_named):
                 logger.info(
                     "KV %s: prefix cache off: %s names no checkpoint, so "
@@ -2127,6 +2128,10 @@ class Engine:
     def prefix_cache_open(self, node_name: str) -> bool:
         return bool(self._runner.prefix_chain_keys(node_name))
 
+    def frees_at_commit(self, node_name: str) -> bool:
+        """Whether a resource of the node frees pages at a commit (`Resource.frees_at_commit`)."""
+        return any(resource.frees_at_commit for resource in self._submodules[node_name].resources.values())
+
     def adopt_cached_prefix(self, head: ScheduleTPNode, caught_up: bool) -> bool:
         """On a TP follower, take rank 0's leases before building the step. False until this rank holds them all."""
         for rid, walk, leases in self._resolve_hits(head):
@@ -2139,7 +2144,7 @@ class Engine:
     def release_cached_prefix(self, batch: ExecutingBatch) -> None:
         """Give back the leases of a step this rank built and won't run."""
         ctx = batch.step_context
-        for rid in batch.request_ids:
+        for rid in (*batch.request_ids, *batch.cached_rids):
             self._runner.release_cached_prefix(rid, batch.node_name, ctx.walk_of(rid))
 
     def drop_cached_prefix(self, head: ScheduleTPNode) -> None:
