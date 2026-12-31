@@ -3083,6 +3083,12 @@ class KVManager(AttentionResource):
     def unreserve(self, rid: str) -> None:
         self.admission.unreserve(rid)
 
+    def keep_for(
+        self, rid: str, node_name: str, graph_walk: str, published: PublishedKVInfo | None,
+    ) -> None:
+        self.prefix_cache.root_chains(rid)
+        self.admission.keep_for(rid, node_name, graph_walk, published)
+
     def confirm_reserve(self, rid: str) -> int:
         return self.admission.confirm_reserve(rid)
 

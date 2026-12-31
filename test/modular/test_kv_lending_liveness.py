@@ -257,7 +257,7 @@ def _state(kv) -> tuple:
     admission = kv.admission
     return (
         {rid: replace(allotment, grown_from=0) for rid, allotment in kv.pool.allotments.items()},
-        {rid: replace(admitted) for rid, admitted in admission._admitted.items()},
+        {rid: replace(admitted, kept=0) for rid, admitted in admission._admitted.items()},
         kv.pool.unused, kv.pool.borrowable, kv.pool.room(), dict(admission.asks),
         set(admission._stalled),
         set(kv.pool.guaranteed), set(admission._hosted), dict(kv._cpu_pool.reserved),
@@ -548,3 +548,40 @@ def test_a_borrower_refused_its_drops_holding_lent_pages(batched):
             (5, "r0", 1, 2, False, True)]
 
     _drive(kv, {}, rows, batched, decode=PAGE_SIZE // 2, refuse=[(9, "b1")])
+
+
+def _held_elsewhere(kv) -> _Refuses:
+    """Another resource of ``kv``'s node refuses h. A request on ``solo`` asks only the KV cache."""
+    refuses = _Refuses()
+    refuses.hold.add("h")
+    _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "zz": refuses}, node_resources={NODE: ["kv", "zz"], "solo": ["kv"]}))
+    return refuses
+
+
+def test_a_guaranteed_request_leaves_the_pages_kept_for_one_another_resource_refuses():
+    """g counted the pages v could give back as room, and took the free ones, which were kept for h."""
+    kv = _pool(growth_room=False)
+    refuses = _held_elsewhere(kv)
+    _running(kv, "v", 4, arrival=0)
+    _request(kv, "h", 4, arrival=1)
+    _request(kv, "g", 4, arrival=2, guaranteed=True, decodes=PAGE_SIZE)
+    assert not _ready(kv, "h")
+
+    assert _runner(kv).admit_retrieve("g", "solo", WALK).queued, "g took pages kept for h"
+    refuses.hold.clear()
+    assert _ready(kv, "h")
+
+
+def test_the_pages_kept_for_a_request_the_host_has_no_room_for_cover_what_it_grows_into():
+    """h can move only to the host, which is full, so it reserves its footprint of 6 pages and not its prompt of 2."""
+    kv = _pool(growth_room=False)
+    kv._cpu_pool = host._HostPool(1)
+    refuses = _held_elsewhere(kv)
+    _request(kv, "h", 2, arrival=0, rebuildable=False, decodes=4 * PAGE_SIZE)
+    _request(kv, "p", 5, arrival=1, decodes=1)
+    assert not _ready(kv, "h")
+
+    assert _runner(kv).admit_retrieve("p", "solo", WALK).queued, "p took pages h needs"
+    assert "h" not in kv.pool.guaranteed, "h turned guaranteed though it can't start yet"
+    refuses.hold.clear()
+    assert _ready(kv, "h") and "h" in kv.pool.guaranteed

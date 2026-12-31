@@ -726,6 +726,60 @@ def test_the_kv_keeps_every_page_of_a_request_another_resource_refuses():
     assert runner.admit_waiting(lambda rid, node: None) == [(NODE, "head")], "the head's pages were gone"
 
 
+def _behind_a_slot(**pages: int) -> tuple[KVManager, _Picky, StepRunner]:
+    """A pool of 9 pages with ``pages`` per request, in arrival order. The head asks for a slot before it asks the KV
+    cache, since the runner orders resources by name, and none is free. The others ask only the KV cache."""
+    kv, slots = _manager(max_num_pages=10), _Picky()
+    runner = StepRunner({"a_slots": slots, "kv": kv}, node_resources={NODE: ["a_slots", "kv"], "solo": ["kv"]})
+    slots.refused.add("head")
+    for i, (rid, count) in enumerate(pages.items()):
+        _laid_out(kv, rid, list(range(1000 * i, 1000 * i + count * PAGE_SIZE)))
+    return kv, slots, runner
+
+
+def test_pages_an_older_request_frees_are_kept_for_one_that_waits_for_another_resource():
+    """Nothing tries the head again until a slot is free, so p took the pages r freed."""
+    kv, slots, runner = _behind_a_slot(r=7, head=6, p=4)
+    assert runner.admit_retrieve("r", "solo", WALK).ready
+    assert runner.admit_retrieve("head", NODE, WALK).queued and runner.admit_retrieve("p", "solo", WALK).queued
+
+    runner.remove_request("r")
+    assert not runner.admit_waiting(lambda rid, node: None), "p took pages kept for the head"
+
+    slots.refused.clear()
+    slots.moved += 1
+    assert runner.admit_waiting(lambda rid, node: None) == [(NODE, "head")], "the head had a slot and no pages"
+
+
+def test_pages_are_kept_for_a_request_that_becomes_first_while_it_waits_for_another_resource():
+    """The head was refused its slot while it passed g, and nothing tried it again once g had started."""
+    kv, slots, runner = _behind_a_slot(r=5, g=5, head=4, p=4)
+    assert runner.admit_retrieve("r", "solo", WALK).ready
+    for rid, node in (("g", "solo"), ("head", NODE)):
+        assert runner.admit_retrieve(rid, node, WALK).queued
+
+    runner.remove_request("r")
+    assert runner.admit_waiting(lambda rid, node: None) == [("solo", "g")]
+    assert runner.admit_retrieve("p", "solo", WALK).queued, "p took pages kept for the head"
+
+    slots.refused.clear()
+    slots.moved += 1
+    assert runner.admit_waiting(lambda rid, node: None) == [(NODE, "head")]
+
+
+def test_requests_behind_one_canceled_while_it_waits_for_a_slot_start_at_once():
+    kv, _, runner = _behind_a_slot(head=6, p=4)
+    assert runner.admit_retrieve("head", NODE, WALK).queued and runner.admit_retrieve("p", "solo", WALK).queued
+
+    runner.remove_request("head")
+    assert not kv.admission._kept
+    assert runner.admit_waiting(lambda rid, node: None) == [("solo", "p")], "p waits for a canceled request's pages"
+
+    # a new request on the canceled one's handle
+    _laid_out(kv, "head", list(range(5000, 5000 + 5 * PAGE_SIZE)))
+    assert runner.admit_retrieve("head", "solo", WALK).ready, "it waits for a slot it never asked for"
+
+
 def _returning_passer(*, passer="p", keeper="keeper", keeper_age=4, ahead=None, picky=None):
     """The passer took seven pages past a head that has since left. Its drop keeps them for the oldest waiting request
     that arrived before it, if any."""

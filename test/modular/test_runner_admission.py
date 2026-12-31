@@ -91,8 +91,7 @@ class _LendingPool(_StubPool):
             return self.free
         return self.reserve(rid, node_name, graph_walk, published)
 
-    def unreserve(self, rid):
-        super().unreserve(rid)
+    def keep_for(self, rid, node_name, graph_walk, published):
         self.kept[rid] = self.needs.get(rid, 1)
 
 

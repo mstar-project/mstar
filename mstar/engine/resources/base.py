@@ -577,8 +577,12 @@ class Resource(ResidentHooks, ABC):
         return
 
     def unreserve(self, rid: str) -> None:
-        """Give back what `reserve` took, because another resource ``rid`` asks didn't fit. A resource that overrides
-        `reserve_past` still has to leave ``rid`` that much there."""
+        """Give back what `reserve` took, because another resource ``rid`` asks didn't fit."""
+        return
+
+    def keep_for(self, rid: str, node_name: str, graph_walk: str, published: "PublishedInfo | None") -> None:
+        """Keep what ``rid``, first in the queue, needs here. It waits for another resource, and a request is about to
+        pass it. A resource whose `reserve_past` always leaves the first request that much needs no override."""
         return
 
     def stop_growing(self, rid: str) -> None:

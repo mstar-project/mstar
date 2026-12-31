@@ -2369,8 +2369,9 @@ def test_a_reservation_another_resource_undoes_never_reaches_the_followers(monke
     assert _counts(follower) == _counts(leader), "the follower didn't grow o's allotment"
 
 
+@pytest.mark.parametrize("other", ["aa", "zz"], ids=["asked first", "asked last"])
 @pytest.mark.parametrize("host_pages", [4, 1], ids=["the host has room", "the host has none"])
-def test_a_request_another_resource_refuses_leaves_the_host_cache_and_its_class_alone(monkeypatch, host_pages):
+def test_a_request_another_resource_refuses_leaves_the_host_cache_and_its_class_alone(monkeypatch, host_pages, other):
     """Only the host can free o, so the KV cache sets host room aside for it, or guarantees it when there is none.
     Another resource of the node then refuses o. Rank 0 had already evicted cached host pages for it, or guaranteed
     it, and no move told the followers about the eviction."""
@@ -2382,7 +2383,7 @@ def test_a_request_another_resource_refuses_leaves_the_host_cache_and_its_class_
         kv._cpu_pool.index.insert_run(keys, cached, None)
         kv._cpu_pool.arena.release(cached)
     full = _Full()
-    lead._runner = StepRunner({"kv": leader, "zz": full}, node_resources={NODE: ["kv", "zz"]})
+    lead._runner = StepRunner({"kv": leader, other: full}, node_resources={NODE: ["kv", other]})
     full.refuses = True
     _ingest((leader, follower), "o", 2, arrival=0, rebuildable=False)
 

@@ -294,24 +294,18 @@ class Admission:
         self._forget_refusal(rid, entry)
         taken: list[str] = []
         for key, (node_name, graph_walk) in entry.asked.items():
-            # Once a resource refuses ``rid``, still try those that let requests pass, so that the KV cache keeps the
-            # pages ``rid`` needs.
-            if entry.held is not None and key not in self._passes:
-                continue
             published = published_of(node_name)
             resource = self._resources[key]
             reserve = resource.reserve_past if key in passing else resource.reserve
             mark = reserve(rid, node_name, graph_walk, None if published is None else published.get(key))
-            if mark is None:
-                taken.append(key)
-            elif entry.held is None:
+            if mark is not None:
+                for done in taken:
+                    self._resources[done].unreserve(rid)
                 entry.held = Held(key, mark, key in passing)
-        if entry.held is not None:
-            for key in taken:
-                self._resources[key].unreserve(rid)
-            if entry.held.passing:
-                self._refused.setdefault(entry.held, set()).add(rid)
-            return None
+                if entry.held.passing:
+                    self._refused.setdefault(entry.held, set()).add(rid)
+                return None
+            taken.append(key)
         # Journal only once every resource has reserved, since the other ranks can't undo a reservation.
         for key in taken:
             resource = self._resources[key]
@@ -323,7 +317,7 @@ class Admission:
         return entry.nodes
 
     def _pass(
-        self, rid: str, published_of: Callable[[str], Mapping[str, PublishedInfo] | None], blocked: set[str],
+        self, rid: str, published_of: Callable[[str], Mapping[str, PublishedInfo] | None], blocked: dict[str, str],
     ) -> dict[str, str] | None:
         """Admit waiting ``rid`` where it stands in each queue: first, or behind a first request in ``blocked``
         whose resource lets requests pass, in a queue no return holds back. Return the nodes waiting on it, or None,
@@ -331,18 +325,28 @@ class Admission:
         entry = self._waiting[rid]
         if entry.held is not None or self._held_back(rid):
             return None
-        passing = [key for key in entry.asked if self._queues[key][0] != rid]
-        if any(key not in self._passes or self._queues[key][0] not in blocked for key in passing):
+        firsts = {key: first for key in entry.asked if (first := self._queues[key][0]) != rid}
+        if any(key not in self._passes or first not in blocked for key, first in firsts.items()):
             return None
-        nodes = self._reserve(rid, published_of, passing)
+        for key, first in firsts.items():
+            if blocked[first] != key:
+                waiting = self._waiting[first]
+                node_name, graph_walk = waiting.asked[key]
+                published = waiting.published.get(node_name)
+                self._resources[key].keep_for(
+                    first, node_name, graph_walk, None if published is None else published.get(key),
+                )
+        nodes = self._reserve(rid, published_of, firsts)
         if nodes is None:
             blocked.update(self._blocked([rid]))
         return nodes
 
-    def _blocked(self, rids: Iterable[str]) -> set[str]:
-        """Those of the waiting ``rids`` that can't start now and may be passed: a resource refused each, as a first
-        request or while it passed, and hasn't grown since."""
-        return {rid for rid in rids if (held := self._waiting[rid].held) is not None and not self._grew(held)}
+    def _blocked(self, rids: Iterable[str]) -> dict[str, str]:
+        """Those of the waiting ``rids`` that can't start now and may be passed, each with the resource that refused it,
+        as a first request or while it passed, and hasn't grown since."""
+        return {
+            rid: held.key for rid in rids if (held := self._waiting[rid].held) is not None and not self._grew(held)
+        }
 
     def _grew(self, held: Held) -> bool:
         return self._resources[held.key].grew_since(held.mark)
