@@ -208,19 +208,36 @@ def test_ep_stateful_router(world_size, dev):
 
     blocks = _ep_blocks(world_size, ckpt, router_factory, router_w, device, dtype)
     ref = _reference(ckpt, router_factory(), router_w, device, dtype)
+    assert isinstance(ref.gate, _StatefulRouter)
 
     x = torch.randn(6, HIDDEN, device=device, dtype=dtype)
     states = [None] * world_size
     ref_state = None
     with torch.no_grad():
-        for _ in range(2):
+        for step in range(1, 3):
             results = [b(x, router_states=s, return_router_states=True) for b, s in zip(blocks, states, strict=True)]
             expected, ref_state = ref(x, router_states=ref_state, return_router_states=True)
+            torch.testing.assert_close(ref_state, step * x)
             states = [s for _, s in results]
             for s in states:
                 torch.testing.assert_close(s, ref_state)
             total = torch.stack([o.float() for o, _ in results]).sum(0).to(dtype)
             torch.testing.assert_close(total, expected, **_tol(dtype))
+        # Without the flag, forward returns a bare tensor even with a stateful router.
+        bare = ref(x)
+        assert isinstance(bare, torch.Tensor) and bare.shape == x.shape
+
+
+def test_default_topk_router_is_stateless():
+    """Default block router is TopKRouter, which accepts and ignores router_states."""
+    from mstar.model.components import TopKRouter
+
+    block = ParallelSparseMoeBlock(HIDDEN, NUM_EXPERTS, TOP_K, INTER)
+    assert isinstance(block.gate, TopKRouter)
+    x = torch.randn(5, HIDDEN)
+    weights, experts, state = block.gate(x)
+    assert weights.shape == (5, TOP_K) and experts.shape == (5, TOP_K) and state is None
+    assert block.gate(x, router_states=torch.randn(5, HIDDEN))[2] is None
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 4, 8])

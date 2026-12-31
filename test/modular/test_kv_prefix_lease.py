@@ -468,7 +468,7 @@ def test_a_pool_that_lost_the_prompt_answers_0_so_no_pool_skips_it(evicted):
     for pool in pools.values():
         _write(pool, "a", tokens)
         pool.remove_request("a")
-    pools[evicted]._evict(pools[evicted].config.num_units)
+    pools[evicted].evict(pools[evicted].config.num_units)
     inputs = ARNodeInputs(input_seq_len=100)
 
     def resend(rid: str, runner: StepRunner) -> int:
@@ -630,7 +630,7 @@ def test_eviction_takes_window_pages_before_the_full_page_they_end_on():
     kv.remove_request("a")
     window = kv._index.num_pages() - len(full)
 
-    kv._evict(window)
+    kv.evict(window)
 
     assert all(kv._index.holds(page) for page in full), (
         "eviction dropped a full layers' page while window pages that only it reaches stayed cached"
@@ -762,7 +762,7 @@ def test_match_scans_window_pages_backward_so_missing_windows_probe_once_per_ste
     _write(kv, "a", tokens)
     kv.remove_request("a")
     # Evict every window leaf while keeping all 20 full pages.
-    kv._evict(kv._index.num_pages() - 20)
+    kv.evict(kv._index.num_pages() - 20)
     rooted = [fingerprint(ROOT, key) for key in _keys(tokens)]
 
     probes = 0

@@ -21,7 +21,7 @@ IS_COLLECTED = SELECTOR_NS["is_collected"]
 SHARDS = runpy.run_path(str(REPO_ROOT / "scripts/ci/shard_plugin.py"))  # the CPU Core shards (MSTAR_CI_SHARD)
 # pytest's default python_files
 TEST_MODULE_PATTERNS = ("test_*.py", "*_test.py")
-# runs in its own CPU Core shard, beside the rest
+# runs in a job of its own, beside the CPU Core shards
 TP_SIM = "test/modular/test_tp_async_lockstep_sim.py"
 
 # test/cpu-core.txt as it was when CPU Core stopped reading it. Every module
@@ -213,6 +213,31 @@ RETIRED = {
     "test/modular/test_transcription_utf8.py": (
         "migrated to test/rust/test_rust_transcription_utf8.py on mstar-server"
     ),
+    "test/modular/test_combined_walk_tp_groups.py": (
+        "merged into test/modular/test_worker_layout.py"
+    ),
+    "test/modular/test_default_socket_prefix.py": (
+        "merged into test/modular/test_cli_serve.py"
+    ),
+    "test/modular/test_packed_token_layout.py": (
+        "merged into test/modular/test_packed_capture_multiplier.py"
+    ),
+    "test/modular/test_speculation_external_inputs.py": (
+        "covered by test/modular/test_graph_speculation.py and rust/src/graph/state.rs"
+    ),
+    "test/modular/test_step_context_rows.py": (
+        "merged into test/modular/test_resource_runner.py"
+    ),
+    "test/modular/test_stream_consumer_final_flag.py": (
+        "merged into test/modular/test_dropped_row_stream_stop.py"
+    ),
+    "test/modular/test_waypoint_benchmark_videos.py": (
+        "tested a private PyAV helper in benchmark/waypoint/benchmark_streaming.py; "
+        "product video encoding is covered by test/modular/test_video_encode.py"
+    ),
+    "test/modular/test_worker_message_handling.py": (
+        "covered on the real graph runtime by test/modular/test_removed_request_messages.py"
+    ),
 }
 
 
@@ -296,9 +321,8 @@ class CpuSelectionTests(unittest.TestCase):
         total = int(total.pop())
         self.assertEqual(sorted(listed), [f"{i}/{total}" for i in range(1, total + 1)],
                          "a CPU Core shard would be missing or run twice")
-        self.assertEqual([leg for leg in legs if ("shard" in leg) == ("args" in leg)], [],
-                         "a leg needs exactly one of shard (the shared CPU_CORE) and args (its own)")
-        # what the shards run: the job's CPU_CORE, through the run step's `matrix.args || env.CPU_CORE`
+        self.assertEqual([leg for leg in legs if "shard" not in leg], [], "a leg without a shard would run every file")
+        # what the shards run: the job's CPU_CORE, through the run step's `env.CPU_CORE`
         cpu_core = job[job.index("      CPU_CORE: >-") + 1:]
         cpu_core = " ".join(x.strip() for x in cpu_core[:next(i for i, x in enumerate(cpu_core)
                                                               if not x.startswith(" " * 8))])
@@ -311,7 +335,7 @@ class CpuSelectionTests(unittest.TestCase):
         env = {key: value(text) for key, _, text in (x.partition(": ") for x in keys if ": " in x and x[0] != "#")}
         self.assertEqual((env.get("MSTAR_CI_SHARD"), env.get("PYTHONPATH")), ("${{ matrix.shard }}", "scripts/ci"),
                          "the shards wouldn't pick their files, or -p wouldn't find the plugin")
-        self.assertTrue(any(value(x).endswith("${{ matrix.args || env.CPU_CORE }}") for x in step
+        self.assertTrue(any(value(x).endswith("${{ env.CPU_CORE }}") for x in step
                             if not x.strip().startswith("#")),
                         "the shards would run without the shared CPU_CORE arguments")
         modules = [path for path in repo_test_modules() if IS_COLLECTED(path, EXPANDED_PATHS)]
@@ -351,12 +375,19 @@ class CpuSelectionTests(unittest.TestCase):
         commands = [line.strip() for line in workflow if not line.strip().startswith("#")]
         self.assertIn(" ".join(CPU_TEST_PATHS), commands)
 
-    def test_the_tp_simulation_runs_in_its_own_shard(self):
+    def test_the_shards_name_a_stuck_test(self):
+        # plugins aren't loaded on their own there, so --timeout alone would stop the run at its arguments
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn('PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"', workflow)
+        self.assertRegex(workflow, r"-p shard_plugin .* -p pytest_timeout --timeout=\d+\n")
+
+    def test_the_tp_simulation_runs_in_a_job_of_its_own(self):
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         self.assertTrue((REPO_ROOT / TP_SIM).is_file())
         self.assertTrue(IS_COLLECTED(TP_SIM, EXPANDED_PATHS))
         self.assertIn(f"--ignore={TP_SIM}", workflow)
-        self.assertIn(f"args: -n 3 {TP_SIM}", workflow)
+        job = workflow[workflow.index("\n  tp-sim:\n"):workflow.index("\n  cpu-core:\n")]
+        self.assertRegex(job, rf"python -m pytest [^#]* -n 3 {re.escape(TP_SIM)}\n")
 
     def test_real_manifest_excludes_only_documented_incompatible_modules(self):
         excluded = manifest_lines("test/cpu-mac-exclude.txt")
@@ -364,7 +395,6 @@ class CpuSelectionTests(unittest.TestCase):
             "test/modular/test_waypoint_components.py",
             "test/modular/test_waypoint_dit.py",
             "test/modular/test_flex_attention_resource.py",
-            "test/modular/test_waypoint_benchmark_videos.py",
         })
         self.assertEqual(
             SELECT_TESTS(EXPANDED_PATHS, excluded),

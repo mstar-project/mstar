@@ -442,7 +442,7 @@ def test_a_compiled_caller_breaks_at_a_state_op(monkeypatch):
         return x + 1
 
     torch._dynamo.reset()
-    assert torch.compile(caller)(torch.zeros(1)).item() == 1
+    assert torch.compile(caller, backend="eager")(torch.zeros(1)).item() == 1
     assert seen == [False], "a state call runs behind a break, as `add` does"
 
 

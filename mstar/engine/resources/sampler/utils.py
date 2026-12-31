@@ -2106,7 +2106,6 @@ def sample_accelerator_graphable_gpu(
                 # seed, offset) yield different tokens at different batch positions.
                 # Sampling is thus reproducible only within a fixed batch layout; under
                 # continuous batching (shifting positions) a request's stream is not.
-                # Measured in test/sampling_test/flashinfer_batch_test.py (raw FlashInfer).
                 samples = _top_k_top_p_sampling_from_probs(
                     probs, torch.where(top_k > 0, top_k, logits.shape[1]), top_p, deterministic=True,
                     seed=seed, offset=offset,

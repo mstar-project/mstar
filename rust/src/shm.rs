@@ -24,8 +24,8 @@ use thiserror::Error;
 pub const ALIGN: usize = 256;
 
 #[inline]
-fn align_up(n: usize) -> usize {
-    n.div_ceil(ALIGN) * ALIGN
+fn checked_align_up(n: usize) -> Option<usize> {
+    n.div_ceil(ALIGN).checked_mul(ALIGN)
 }
 
 #[derive(Debug, Error)]
@@ -77,7 +77,7 @@ impl Allocator {
     }
 
     fn alloc(&mut self, n: usize) -> Option<usize> {
-        let n = align_up(n.max(1));
+        let n = checked_align_up(n.max(1))?;
         for i in 0..self.free.len() {
             let (off, len) = self.free[i];
             if len >= n {
@@ -447,7 +447,8 @@ impl SegmentedShmArena {
 
     /// Reserve `nbytes`; returns `(segment_index, offset)`. Tries existing
     /// segments first-fit, then grows by one segment (a dedicated one when
-    /// `nbytes` exceeds the segment size), up to `max_segments`.
+    /// `nbytes` exceeds the segment size), within both `max_segments` and the
+    /// `segment_size * max_segments` byte budget.
     pub fn reserve(&self, nbytes: usize) -> Result<(usize, usize), ShmError> {
         let mut segments = self.segments.lock().expect("segments lock");
         for (i, seg) in segments.iter().enumerate() {
@@ -455,15 +456,23 @@ impl SegmentedShmArena {
                 return Ok((i, off));
             }
         }
-        if segments.len() >= self.max_segments {
-            return Err(ShmError::Full {
-                need: nbytes,
-                free: segments.iter().map(|s| s.bytes_free()).sum(),
-                total: segments.iter().map(|s| s.size()).sum(),
-            });
+        let total: usize = segments.iter().map(|s| s.size()).sum();
+        let max_bytes = self.segment_size.saturating_mul(self.max_segments);
+        let full = || ShmError::Full {
+            need: nbytes,
+            free: segments.iter().map(|s| s.bytes_free()).sum(),
+            total,
+        };
+        let aligned = checked_align_up(nbytes.max(1)).ok_or_else(full)?;
+        // New segments are at least segment_size, so any remaining headroom smaller
+        // than segment_size is left unused and spills rather than minting tiny segments.
+        let size = self.segment_size.max(aligned);
+        if segments.len() >= self.max_segments
+            || !matches!(total.checked_add(size), Some(new_total) if new_total <= max_bytes)
+        {
+            return Err(full());
         }
         let idx = segments.len();
-        let size = self.segment_size.max(align_up(nbytes.max(1)));
         let name = format!("{}.seg{idx}", self.base);
         let mut failed = self.failed_growth.lock().expect("failed_growth lock");
         if let Some(f) = failed
@@ -723,12 +732,37 @@ mod tests {
     }
 
     #[test]
-    fn oversized_allocation_gets_dedicated_segment() {
+    fn oversized_allocation_gets_dedicated_segment_within_byte_cap() {
         let base = name("big");
-        let mut a = SegmentedShmArena::create(&base, 1024, 4).unwrap();
-        let (seg, off) = a.reserve(5000).unwrap(); // > segment_size
+        let a = SegmentedShmArena::create(&base, 1024, 4).unwrap(); // 4096 B cap
+        // 5000 B (5120 aligned) + 1024 B seg0 exceeds the 4096 B byte cap -> Full (spills).
+        assert!(matches!(a.reserve(5000), Err(ShmError::Full { .. })));
+        assert!(matches!(a.reserve(usize::MAX), Err(ShmError::Full { .. })));
+        assert!(matches!(a.reserve(usize::MAX - (ALIGN - 1)), Err(ShmError::Full { .. })));
+        assert_eq!(a.num_segments(), 1);
+        assert!(!Path::new(&shm_path(&a.segment_name(1))).exists());
+
+        // 2500 B (2560 aligned) + 1024 B seg0 = 3584 B <= 4096 B -> dedicated segment.
+        let (seg, off) = a.reserve(2500).unwrap(); // > segment_size
         assert_eq!((seg, off), (1, 0));
-        assert!(a.segment(1).unwrap().size() >= 5000);
+        assert_eq!(a.segment(1).unwrap().size(), 2560);
+        assert_eq!(a.stats().0, 3584);
+
+        // Filling seg0 and asking for another 1024 B segment would reach 4608 B > 4096 B,
+        // so the byte cap stops growth even with num_segments (2) < max_segments (4).
+        assert_eq!(a.reserve(1000).unwrap(), (0, 0));
+        assert!(matches!(a.reserve(500), Err(ShmError::Full { .. })));
+        assert_eq!(a.num_segments(), 2);
+    }
+
+    #[test]
+    fn oversized_allocation_exact_byte_cap_boundary() {
+        let base = name("exact");
+        let a = SegmentedShmArena::create(&base, 1024, 4).unwrap(); // 4096 B cap, 3072 B remaining
+        assert!(matches!(a.reserve(3073), Err(ShmError::Full { .. })));
+        assert_eq!(a.num_segments(), 1);
+        assert_eq!(a.reserve(3072).unwrap(), (1, 0));
+        assert_eq!(a.stats().0, 4096);
     }
 
     #[test]
@@ -770,7 +804,9 @@ mod tests {
         ));
         assert!(!Path::new(&shm_path(&n)).exists());
 
-        let a = SegmentedShmArena::create(&name("nospaceseg"), 4096, 2).unwrap();
+        // Size the byte cap past too_big so reserve reaches the /dev/shm LowSpace check.
+        let max_segments = too_big.div_ceil(4096) + 2;
+        let a = SegmentedShmArena::create(&name("nospaceseg"), 4096, max_segments).unwrap();
         for _ in 0..2 {
             assert!(matches!(a.reserve(too_big), Err(ShmError::LowSpace { .. })));
         }

@@ -173,7 +173,7 @@ def _qwen3_5_reference(config, encoders=()) -> list:
         ),
         AttentionSpec(
             resource_key=ATTN, nodes={"LLM"},
-            config=AttentionConfig(kv_cache=KV_CACHE, splits=(_MIXED_SPLIT,)),
+            config=AttentionConfig(kv_cache=KV_CACHE, splits=(_MIXED_SPLIT,), decode_fmha=True),
         ),
         # The layers apply their own MRoPE, so nothing rotates through the position resource.
         PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(kv_cache=KV_CACHE, rotates=False)),

@@ -486,8 +486,9 @@ def test_rp_and_suite_facts(tmp_path):
 # ---------------------------------------------------------------- the e2e suite and the CLI
 
 FAKE_SERVE = r'''
-import argparse, json, sys, time
+import argparse, json, signal, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+signal.signal(signal.SIGINT, signal.default_int_handler)   # as `mstar serve`: a background shell passes it on ignored
 
 DELAY, SUFFIX, DONE = {delay}, {suffix!r}, {done}
 p = argparse.ArgumentParser()
@@ -991,6 +992,7 @@ def test_non_finite_actions_fail_and_never_calibrate_a_limit(tmp_path):
 
 
 def test_sse_errors_dead_servers_undecodable_outputs_and_base_only_gaps(tmp_path):
+    pytest.importorskip("websockets")  # request_path imports it
     from benchmark.eval.e2e import request_path
 
     class Resp:

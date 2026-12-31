@@ -588,6 +588,21 @@ def test_reassigning_the_same_rids_keeps_the_padded_list():
     assert ctx.padded_request_ids == padded
 
 
+def test_rewriting_the_request_list_refreshes_the_set():
+    ctx = _ctx((1, 2, 3))
+    assert not ctx.is_padding_row(1) and not ctx.is_padding_row(99)
+    assert ctx.is_real_row(2) and not ctx.is_real_row(99)
+    ctx.set_padded_rids([1, 2, 3, -1])
+    assert [ctx.is_padding_row(r) for r in (1, 2, 3, -1)] == [False, False, False, True]
+    # a dropped request: the batch rewrites the list and clears the padding
+    ctx.set_padded_rids(None)
+    ctx.request_ids = [1, 3]
+    assert not ctx.is_padding_row(2)  # no padded list: nothing is padding
+    assert not ctx.is_real_row(2) and ctx.is_real_row(3)
+    ctx.set_padded_rids([1, 3, -1, -2])
+    assert ctx.is_padding_row(2) and ctx.is_padding_row(-2) and not ctx.is_padding_row(3)
+
+
 def test_a_refused_pre_admit_gives_back_what_it_reserved():
     """Same reason as ``admit``: the pre-planned step never runs, so nothing
     commits and nothing else returns the reservation. ``clear_preplan`` covers

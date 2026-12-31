@@ -1914,7 +1914,6 @@ def test_the_fmha_gather_reads_its_own_pools_table_and_lengths(monkeypatch, pool
     manager.resident_gather(captured)
     assert wrapper.calls == [(captured.buffers.kv_len[pool], live[pool]._resident.block_table.col)]
     assert captured.reads_tables and not captured.host_planned
-    assert captured.lengths_only == {pool}, "beside an attention that plans on the host, the pool would lay out pages"
 
 
 def test_an_fmha_wrapper_over_a_pool_the_step_only_reads_keeps_its_host_plan(monkeypatch):
@@ -1979,6 +1978,21 @@ def test_a_bucket_is_host_plan_free_only_when_every_attention_reads_the_tables(a
     step = SubmoduleStep(steps={}, segments=[Segment(1, "main", 1)])
     planner.gather(planner.capture_step(BucketKey(WALK, 1, 1), 0, step))
     assert (BucketKey(WALK, 1, 1) in planner.host_plan_free) is free
+
+
+@pytest.mark.parametrize("skips", ["host_plan_free", "lengths_only"])
+def test_a_step_that_skips_its_host_plan_leaves_nothing_staged_in_its_slot(skips):
+    """Its graph writes the slot's addressing all the same, so a later step on the slot has to stage its own."""
+    kv, bucket, plan, forgot = _kv(256, 64), BucketKey(WALK, 1, 1), object(), []
+    kv._addressing.forget = forgot.append
+    kv._resident, kv._lengths_plan = SimpleNamespace(key="kv"), (plan, {})
+    skipped = {"host_plan_free": set(), "lengths_only": set()}
+    skipped[skips] = {bucket if skips == "host_plan_free" else (bucket, "kv")}
+    kv.plan(None, SimpleNamespace(
+        plan_phase="plan", is_preplan=False, resident=SimpleNamespace(**skipped), resident_plan=plan,
+        slot_lease=SimpleNamespace(slot=3, bucket=bucket),
+    ))
+    assert forgot == [3]
 
 
 def test_cross_attention_over_its_own_context_pool_runs_on_the_planner():

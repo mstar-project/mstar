@@ -8,7 +8,6 @@ import asyncio
 import io
 import re
 import sys
-import tempfile
 import threading
 import wave
 from pathlib import Path
@@ -17,6 +16,8 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("pydantic")
+
+from audio_requirements import requires_wav_decoder  # noqa: E402
 
 from mstar.api_server.errors import APIError  # noqa: E402
 from mstar.api_server.openai import audio_windows  # noqa: E402
@@ -33,19 +34,6 @@ def _wav(seconds: float, rate: int = 16_000) -> bytes:
         wf.setframerate(rate)
         wf.writeframes(b"\x00\x01" * int(seconds * rate))
     return buf.getvalue()
-
-
-def _can_read_audio_duration() -> bool:
-    with tempfile.NamedTemporaryFile(suffix=".wav") as f:
-        f.write(_wav(1))
-        f.flush()
-        return audio_windows.audio_duration_seconds(f.name) is not None
-
-
-# an upload is cut into windows only once its duration is read
-requires_audio_duration = pytest.mark.skipif(
-    not _can_read_audio_duration(), reason="long-form windowing needs soundfile or torchcodec"
-)
 
 
 def _text(*parts: str) -> list:
@@ -128,6 +116,7 @@ def _transcribe(server, seconds=1.0, raw_request=None, model="whisper_large", **
     return req, asyncio.run(go())
 
 
+@requires_wav_decoder
 def test_a_short_upload_is_one_window_and_both_bodies_read_its_transcript(tmp_path):
     server = _Server(tmp_path, [_text("<|en|>", "<|0.00|>", " Hello.", "<|1.00|>")])
     req, result = _transcribe(server, response_format="verbose_json")
@@ -149,7 +138,7 @@ def test_a_refusal_before_any_window_is_a_400_and_leaves_no_file(tmp_path, field
     assert not server.submits and server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_an_upload_over_the_duration_limit_is_a_413(tmp_path, monkeypatch):
     monkeypatch.setattr(audio_windows, "MAX_DURATION_SECONDS", 60)
     server = _Server(tmp_path)
@@ -159,7 +148,7 @@ def test_an_upload_over_the_duration_limit_is_a_413(tmp_path, monkeypatch):
     assert not server.submits and server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_parallel_windows_stay_within_the_upload_s_share(tmp_path, monkeypatch):
     monkeypatch.setattr(driver, "PARALLEL_INFLIGHT", 2)
     server = _Server(tmp_path, [_text(f" w{i}") for i in range(5)])
@@ -169,7 +158,7 @@ def test_parallel_windows_stay_within_the_upload_s_share(tmp_path, monkeypatch):
     assert server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_a_window_that_fails_releases_the_others_once_each(tmp_path):
     """``collect_results`` released the failed window itself; the driver releases
     only the windows still on the engine."""
@@ -181,7 +170,7 @@ def test_a_window_that_fails_releases_the_others_once_each(tmp_path):
     assert server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_an_error_chunk_fails_the_upload_and_releases_the_tail_out(tmp_path):
     cut = _text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")
     server = _Server(tmp_path, [cut, _error("bad window", 400), _text(" three")])
@@ -193,7 +182,7 @@ def test_an_error_chunk_fails_the_upload_and_releases_the_tail_out(tmp_path):
     assert server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_a_client_gone_mid_upload_stops_submitting(tmp_path, monkeypatch):
     # fewer than the upload's 20 windows, so some are left unsubmitted
     monkeypatch.setattr(driver, "PARALLEL_INFLIGHT", 8)
@@ -322,7 +311,7 @@ def test_windows_without_timestamps_are_one_segment_each(model):
     assert [(s["start"], s["end"], s["text"]) for s in t.segments] == [(0.0, 30.0, "one"), (30.0, 45.0, "two")]
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_parallel_submits_every_window_without_conditioning(tmp_path):
     server = _Server(tmp_path, [_text(" one"), _text(" two"), _text(" three")])
     _, result = _transcribe(server, seconds=61, language="en")
@@ -332,7 +321,7 @@ def test_parallel_submits_every_window_without_conditioning(tmp_path):
     assert server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_a_parallel_window_that_stops_inside_a_segment_decodes_its_tail(tmp_path):
     """Whisper writes the next segment's start near a window's end and stops;
     in parallel mode the next window starts at the cut, so the audio from the
@@ -352,7 +341,7 @@ def test_a_parallel_window_that_stops_inside_a_segment_decodes_its_tail(tmp_path
     assert server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 @pytest.mark.parametrize("last_end", ["0.50", "29.80"])
 def test_an_unfinished_parallel_window_keeps_its_text_when_there_is_no_tail_to_decode(tmp_path, last_end):
     """A seek point under a second in, or a tail under half a second, is left
@@ -367,7 +356,7 @@ def test_an_unfinished_parallel_window_keeps_its_text_when_there_is_no_tail_to_d
     assert len(server.submits) == 3
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_a_failed_tail_fails_the_upload(tmp_path):
     cut = _text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")
     server = _Server(tmp_path, [cut, _text("<|0.00|>", " Two.", "<|29.00|>"), _text("<|0.00|>", " Three.", "<|1.00|>"),
@@ -378,7 +367,7 @@ def test_a_failed_tail_fails_the_upload(tmp_path):
     assert server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 @pytest.mark.parametrize("cap, expected", [(1, [1, 1, 1, 1]), (3, [3, 2, 1, 1])])
 def test_a_tail_and_fixed_windows_share_the_last_slot(tmp_path, cap, expected):
     cut = _text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")
@@ -402,7 +391,7 @@ def test_a_tail_and_fixed_windows_share_the_last_slot(tmp_path, cap, expected):
     assert server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 @pytest.mark.parametrize("cap", [1, 2])
 def test_a_failed_tail_stops_lookahead(tmp_path, cap):
     cut = _text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")
@@ -423,7 +412,7 @@ def test_a_failed_tail_stops_lookahead(tmp_path, cap):
     assert server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 @pytest.mark.parametrize("method, expected_submits", [("fixed", 0), ("cut", 3)])
 def test_client_leaving_during_a_cut_stops_new_submissions(tmp_path, monkeypatch, method, expected_submits):
     client = _Client()
@@ -444,7 +433,7 @@ def test_client_leaving_during_a_cut_stops_new_submissions(tmp_path, monkeypatch
     assert server.no_files_left()
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_a_finished_tail_frees_its_place_in_the_share(tmp_path, monkeypatch):
     """Tails are read as they land, so an upload whose windows all stop inside a
     segment keeps its share instead of falling back to one window at a time."""
@@ -482,7 +471,7 @@ def test_a_finished_tail_frees_its_place_in_the_share(tmp_path, monkeypatch):
     assert seen[:6] == [4, 4, 5, 6, 7, 8]
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_an_upload_beside_another_keeps_its_half_of_the_cap(tmp_path):
     """Windows past the cap would wait in the conductor with their audio staged,
     so a second upload holds back the first's lookahead to its share."""
@@ -494,7 +483,7 @@ def test_an_upload_beside_another_keeps_its_half_of_the_cap(tmp_path):
     assert server.fanout_share.active == 1
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_a_client_gone_after_a_parallel_tail_releases_it_and_submits_nothing_more(tmp_path, monkeypatch):
     """A window's tail is submitted as soon as that window is in. Once the
     client is found gone, nothing more is submitted and every request still
@@ -524,8 +513,10 @@ def test_a_client_gone_after_a_parallel_tail_releases_it_and_submits_nothing_mor
     assert server.no_files_left()
 
 
-@requires_audio_duration
 def test_an_undecodable_upload_is_a_400(tmp_path, monkeypatch):
+    pytest.importorskip("soundfile")  # reads the header, since the stub below takes torchcodec's place
+    from mstar.model.components import media_io as model_media
+
     def refuse(*args, **kwargs):
         raise RuntimeError("Error opening 'long.wav': Format not recognised.")
 
@@ -538,6 +529,9 @@ def test_an_undecodable_upload_is_a_400(tmp_path, monkeypatch):
     decoders = SimpleNamespace(AudioDecoder=_Decoder)
     monkeypatch.setitem(sys.modules, "torchcodec", SimpleNamespace(decoders=decoders))
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
+    # torchcodec stays selected: with a decoder this broken, the process would pick PyAV, which reads the file
+    torchcodec = model_media._Decoders(model_media._TorchcodecAudio(), model_media._TorchcodecVideo())
+    monkeypatch.setattr(model_media, "_decoders", lambda: torchcodec)
     server = _Server(tmp_path)
     with pytest.raises(APIError) as refused:
         _transcribe(server, seconds=61)
@@ -559,7 +553,7 @@ def test_both_bodies_keep_characters_split_across_chunks(tmp_path):
     assert _segments(req, result) == [(0.0, 1.5, UTF8_TEXT.strip())]
 
 
-@requires_audio_duration
+@requires_wav_decoder
 def test_a_truncated_character_does_not_continue_into_the_next_window(tmp_path):
     # window 1 stops mid-character; window 2 opening on a stray continuation
     # byte is its own request and must not complete it

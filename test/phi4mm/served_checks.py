@@ -93,11 +93,11 @@ def first_diff(a, b) -> int:
 
 
 def main() -> int:
-    from transformers import GPT2TokenizerFast
+    from transformers import PreTrainedTokenizerFast
 
     hub = os.path.expanduser(os.path.join(os.environ.get("HF_HOME", "~/.cache/huggingface"), "hub"))
     snapshot = glob.glob(f"{hub}/models--microsoft--Phi-4-multimodal-instruct/snapshots/*/")[0]
-    tok = GPT2TokenizerFast.from_pretrained(snapshot)
+    tok = PreTrainedTokenizerFast.from_pretrained(snapshot)
     fails = []
     for name, parts in CASES.items():
         routes = REFS["image" if any(kind == "image" for kind, _ in parts) else "text"]

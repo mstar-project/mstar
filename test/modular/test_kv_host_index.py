@@ -354,7 +354,7 @@ def test_a_request_looked_up_skips_the_host_walk_until_its_stream_resets():
 
     assert b_streams.walks == c_streams.walks == 0, "a readiness check walked a looked-up request's streams"
     kv.reset_request("b", free=True)
-    kv._evict(kv._index.num_pages())
+    kv.evict(kv._index.num_pages())
     copied = len(kv._cpu_pool.copied_in)
     _ready(kv, "b")
     assert len(kv._cpu_pool.copied_in) == copied + 6, "a request whose stream reset didn't look its prefix up again"

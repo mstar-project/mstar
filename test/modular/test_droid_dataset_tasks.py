@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 pd = pytest.importorskip("pandas")
+pytest.importorskip("aiohttp")  # benchmark.dataset imports it
 
 from benchmark.dataset import _task_strings  # noqa: E402
 

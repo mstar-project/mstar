@@ -30,9 +30,21 @@ REAL_KNOB_RULES = {
     "min_p": ("in [0, 1] (0 is off)", lambda v: 0 <= v <= 1),
     "repetition_penalty": ("> 0 (1 is off)", lambda v: v > 0),
 }
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+
 INT_KNOB_RULES = {
     "top_k": (">= 0 (0 is off)", lambda v: v >= 0),
 }
+# Additional SamplingReqConfig int knobs range-checked at the API and in
+# SamplingReqConfig.validate, kept outside INT_KNOB_RULES because no model
+# currently forwards a client's value for them.
+EXTRA_INT_KNOB_RULES = {
+    "min_tokens": (">= 0", lambda v: v >= 0),
+    "repetition_window": (">= 0 (0 is off)", lambda v: v >= 0),
+    "top_p_min_keep": (">= 1", lambda v: v >= 1),
+}
+_ALL_INT_KNOB_RULES = {**INT_KNOB_RULES, **EXTRA_INT_KNOB_RULES}
 BOOL_KNOBS = ("ignore_eos", "penalize_prompt", "return_logprobs")
 
 
@@ -45,9 +57,11 @@ def check_real_knob(key: str, value, rule: str, ok) -> None:
 
 
 def check_int_knob(key: str, value, rule: str, ok) -> None:
-    """Raise ``ValueError`` unless ``value`` is an integer satisfying ``ok``."""
+    """Raise ``ValueError`` unless ``value`` is a signed 64-bit integer satisfying ``ok``."""
     if isinstance(value, bool) or not isinstance(value, int) or not ok(value):
         raise ValueError(f"{key} must be an integer {rule}; got {value!r}")
+    if not INT64_MIN <= value <= INT64_MAX:
+        raise ValueError(f"{key} must fit in a signed 64-bit integer; got {value!r}")
 
 
 def check_bool_knob(key: str, value) -> None:
@@ -194,7 +208,7 @@ class SamplingReqConfig(ResourceReqConfig):
         for name, (rule, ok) in REAL_KNOB_RULES.items():
             if (value := getattr(self, name)) is not None:
                 check_real_knob(name, value, rule, ok)
-        for name, (rule, ok) in INT_KNOB_RULES.items():
+        for name, (rule, ok) in _ALL_INT_KNOB_RULES.items():
             if (value := getattr(self, name)) is not None:
                 check_int_knob(name, value, rule, ok)
         for name in BOOL_KNOBS:

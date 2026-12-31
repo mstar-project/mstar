@@ -33,7 +33,6 @@ Text-only mode:
 import logging
 import math
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any, NamedTuple
 
 import torch
@@ -43,6 +42,7 @@ from transformers import AutoTokenizer
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL, PartitionDefinition
 from mstar.engine.precision import NodePrecision, apply_precision, materialize
+from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.state import (
     Array,
     Attend,
@@ -120,6 +120,7 @@ from mstar.streaming.topology import (
     ProducerWalkCtx,
     StreamingGraphEdge,
 )
+from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +136,9 @@ VISION_GRID = "vision_grid"
 SECONDS_PER_GRID = "seconds_per_grid"
 # the vision tower's rotary frequencies, as the vision_encoder node holds the tower
 VISION_ROTARY_FREQS = "model.rotary_pos_emb.inv_freq"
+# A mixed step's decode rows run on the decode kernel and its prompt rows on the prefill one, instead of every
+# one-token row taking a prefill query tile of its own.
+THINKER_MIXED_SPLIT = CombinedSplit(THINKER_MIXED, prefill_walks=("prefill_text", "prefill_audio", "prefill_vision"))
 
 # Code2Wav streaming knobs a deployment YAML's ``model_kwargs`` may set; the
 # rest of the Code2Wav config comes from the checkpoint.
@@ -195,22 +199,6 @@ def _talker_walk(ctx: ProducerWalkCtx) -> str:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _resolve_local_hf_snapshot(repo_id: str, cache_dir: str | None = None) -> str:
-    """Download (or locate) a HuggingFace snapshot and return the local path."""
-    from huggingface_hub import snapshot_download
-
-    try:
-        local_dir = snapshot_download(
-            repo_id=repo_id,
-            cache_dir=cache_dir,
-            local_files_only=False,
-        )
-    except Exception as e:
-        logger.warning("Error downloading from HuggingFace: %s", str(e))
-        return repo_id
-    return str(Path(local_dir))
 
 
 class ThinkerStep(NamedTuple):
@@ -299,7 +287,7 @@ class Qwen3OmniModel(Model):
         # Load config from pretrained checkpoint
         from mstar.model.qwen3_omni.config import Qwen3OmniModelConfig
 
-        local_dir = _resolve_local_hf_snapshot(model_path_hf, cache_dir=cache_dir)
+        local_dir = str(resolve_snapshot_dir(model_path_hf, cache_dir=cache_dir))
         self.config = Qwen3OmniModelConfig.from_pretrained(local_dir)
         self.local_dir = local_dir
         apply_code2wav_serving_overrides(self.config.code2wav, kwargs)
@@ -394,10 +382,12 @@ class Qwen3OmniModel(Model):
 
         audio = self.config.audio_encoder
         return {
+            THINKER_ATTN: {"splits": (THINKER_MIXED_SPLIT,)},
             AUDIO_ATTN: {"max_segments_per_request": AuTEncoderSubmodule.max_windows_per_replay(audio)},
             VISION_ATTN: {
-                # Frames of 256 patches or more fill the largest captured bucket at this many; a pass with more
-                # frames runs the block loop eagerly (`PackedBlockLoopEncoder._fits_replay`).
+                # Frames of 256 patches or more fill the largest captured bucket at this many, however many
+                # requests share the step; a request with more runs alone (`step_capacity`), and a pass of it with
+                # more eagerly (`PackedBlockLoopEncoder._fits_replay`).
                 "max_segments_per_step": VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256,
             },
         }
@@ -938,16 +928,18 @@ class Qwen3OmniModel(Model):
         self, filepath: str, device: str
     ) -> TensorAndMetadata:
         # TODO: support audio in video
-        from qwen_omni_utils.v2_5.vision_process import VIDEO_READER_BACKENDS, fetch_video, smart_nframes
+        import importlib
 
-        install_budgeted_readers(VIDEO_READER_BACKENDS)
+        vp = importlib.import_module("qwen_omni_utils.v2_5.vision_process")
+
+        install_budgeted_readers(vp.VIDEO_READER_BACKENDS, vp)
         # the sampled readers decode the frames fetch_video samples, at full size before resizing them
         probe = probe_video(filepath)
         if probe is not None:
             total, fps, height, width = probe
-            VideoBudget().add(height, width, smart_nframes({"video": filepath}, total_frames=total, video_fps=fps))
+            VideoBudget().add(height, width, vp.smart_nframes({"video": filepath}, total_frames=total, video_fps=fps))
         with header_charged(probe is not None):
-            video_input, video_sample_fps = fetch_video(
+            video_input, video_sample_fps = vp.fetch_video(
                 {"video": filepath},
                 return_video_sample_fps=True,
                 image_patch_size=14,

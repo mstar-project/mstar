@@ -1238,8 +1238,8 @@ class AcceleratorGraphRunner:
         failed = [key for key in self.dropped_buckets if key not in refused]
         if failed:
             logger.error(
-                "AcceleratorGraphRunner[%s]: captured %d of %d buckets; these run "
-                "eagerly: %s",
+                "AcceleratorGraphRunner[%s]: captured %d of %d buckets; steps that need "
+                "one of these run eagerly or are split: %s",
                 self._submodule_name, len(plain) - len(self.dropped_buckets),
                 len(plain), failed,
             )
@@ -1642,8 +1642,25 @@ class AcceleratorGraphRunner:
             for i, config in enumerate(self._capture_configs) if i not in self._blocked_configs
         )
 
+    def captures_batch(self, graph_walk: str, bs: int) -> bool:
+        """Whether a batch of ``bs`` finds a batched bucket under every key
+        this walk is captured with (``additional_key_info``)."""
+        return all(
+            self.select_batched_bucket(graph_walk, bs, config.additional_key_info) is not None
+            for i, config in enumerate(self._capture_configs)
+            if i not in self._blocked_configs and graph_walk in config.replay_graph_walks
+        )
+
     def max_batch_size_for(self, graph_walk: str) -> int | None:
-        """Largest batch this walk was captured for, or None for no cap.
+        """The most requests a batch of this walk should hold, or None for no cap.
+
+        For a batched capture that is the largest size captured, since a larger
+        batch runs eager. An eager step takes as long as five or six small
+        replays though, so where every size captured is under a quarter of the
+        largest configured, it is the largest configured. It always is for a
+        packed capture: a mixed step takes a prompt only while its decode rows
+        are under the cap, so with a cap below the decode steps' no prompt
+        would run until enough requests finish.
 
         A config that opts out of capping captures only an acceleration subset
         of batch sizes — larger batches run eager rather than being split — so
@@ -1651,12 +1668,18 @@ class AcceleratorGraphRunner:
         out, nothing here caps it. A config a resource blocked captured nothing,
         and caps nothing either.
         """
-        capped = [
+        configured = max((
             max(self._batch_sizes(config)) for i, config in enumerate(self._capture_configs)
             if i not in self._blocked_configs and graph_walk in config.replay_graph_walks
             and config.caps_eager_batch_size and self._batch_sizes(config)
-        ]
-        return max(capped) if capped else None
+        ), default=None)
+        if configured is None:
+            return None
+        captured = max((
+            key.bs for key, bucket in self._buckets.items()
+            if key.graph_walk == graph_walk and bucket.config.caps_eager_batch_size and not _is_packed(bucket.config)
+        ), default=0)
+        return captured if captured and 4 * captured >= configured else configured
 
     def can_run(
         self, graph_walk: str, bs: int, num_tokens: int,
