@@ -736,3 +736,126 @@ def test_voice_clip_is_accepted_or_refused(cls, case):
     assert sub["out"] == ["audio"]
     assert sub["files"] == {"audio": [expected_wav_fn()]}
     assert "ref_audio" not in sub["mk"]
+
+
+@pytest.mark.parametrize(
+    "empty_chunks",
+    [
+        [],
+        [_Chunk("audio", b"")],
+        [_Chunk("text", b"spoken only")],
+    ],
+    ids=["no-chunks", "empty-audio", "text-only"],
+)
+def test_empty_speech_reply_returns_500_instead_of_200(empty_chunks):
+    """A speech piece that completes without PCM bytes must fail with HTTP 500
+    (or an in-band error on a later chunked piece), never a silent HTTP 200."""
+    import asyncio
+    import threading
+
+    class _EmptySpeechStub(_StubAPIServer):
+        def __init__(self):
+            super().__init__()
+            self.release_empty: threading.Event | None = None
+
+        async def iter_result_chunks(self, request_id):
+            text = self.texts.get(request_id) or ""
+            if "empty-piece" in text:
+                if self.release_empty is not None:
+                    await asyncio.to_thread(self.release_empty.wait, 10)
+                for c in empty_chunks:
+                    yield c
+                return
+            for c in _audio(text):
+                yield c
+
+    stub = _EmptySpeechStub()
+    with _model_stack("qwen3_tts_1p7b", stub) as (port, _upload):
+        for body in (
+            {"input": "empty-piece", "response_format": "wav", "stream": False},
+            {"input": "empty-piece", "response_format": "pcm", "stream": False},
+            {"input": "empty-piece", "response_format": "wav", "stream": True},
+            {"input": "empty-piece", "response_format": "pcm", "stream": True},
+            {"input": "empty-piece", "response_format": "wav", "stream_format": "sse"},
+            {"input": "empty-piece", "response_format": "pcm", "stream_format": "sse"},
+        ):
+            status, headers, data = _http(port, body)
+            assert status == 500, (body, status, headers, data)
+            assert json.loads(b"".join(data)) == {
+                "error": {"message": "model produced no audio", "type": "server_error", "code": 500}
+            }
+
+        # Multi-piece: earlier pieces produce audio, a later piece produces none.
+        multi = LONG + " Now trigger empty-piece."
+        pieces = _plan_pieces(ADAPTER_REGISTRY["qwen3_tts_1p7b"], {"input": multi})
+        empty_at = next(i for i, p in enumerate(pieces) if "empty-piece" in p)
+        assert empty_at > 0
+        expected_prefix_chunks = [c for p in pieces[:empty_at] for c in _piece_pcm_chunks(p)]
+        expected_prefix_pcm = b"".join(expected_prefix_chunks)
+
+        status, _, data = _http(port, {"input": multi, "stream": False})
+        assert status == 500, (status, data)
+        assert json.loads(b"".join(data))["error"]["message"] == "model produced no audio"
+
+        status, headers, chunks = _http(port, {"input": multi, "stream_format": "sse"})
+        assert (status, headers.get("content-type")) == (200, SSE_TYPE)
+        events = _sse_pieces(chunks)
+        assert events[:-1] == [
+            {"type": "speech.audio.delta", "audio": base64.b64encode(c).decode("ascii")}
+            for c in [STREAMING_WAV_HEADER, *expected_prefix_chunks]
+        ]
+        assert events[-1] == {
+            "type": "error",
+            "error": {"message": "model produced no audio", "type": "server_error", "code": 500},
+        }
+        assert not any(e["type"] == "speech.audio.done" for e in events)
+
+        # Raw streamed transfer: gate the empty piece until the client receives
+        # piece 0's PCM so hyper flushes headers + PCM before the body error
+        # aborts the chunked transfer without a terminal 0\r\n\r\n.
+        stub.release_empty = threading.Event()
+        payload = json.dumps({"input": multi, "response_format": "pcm", "stream": True}).encode()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=15) as sock:
+                sock.sendall(
+                    b"POST /v1/audio/speech HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                    b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(payload) + payload
+                )
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    part = sock.recv(65536)
+                    assert part, f"connection closed before headers: {raw!r}"
+                    raw += part
+                head, rest = raw.split(b"\r\n\r\n", 1)
+                lines = head.decode().split("\r\n")
+                raw_headers = {k.lower(): v.strip() for k, v in (ln.split(":", 1) for ln in lines[1:])}
+                assert lines[0].startswith("HTTP/1.1 200 ")
+                assert raw_headers.get("content-type") == "audio/pcm"
+                assert raw_headers.get("transfer-encoding") == "chunked"
+
+                received_pcm = bytearray()
+                while len(received_pcm) < len(expected_prefix_pcm):
+                    while b"\r\n" not in rest:
+                        part = sock.recv(65536)
+                        assert part, f"closed before prefix PCM arrived: {bytes(received_pcm)!r}"
+                        rest += part
+                    size_line, after = rest.split(b"\r\n", 1)
+                    n = int(size_line, 16)
+                    assert n > 0, f"unexpected clean EOF before empty piece: {bytes(received_pcm)!r}"
+                    while len(after) < n + 2:
+                        part = sock.recv(65536)
+                        assert part, f"truncated mid-chunk: {after!r}"
+                        after += part
+                    received_pcm.extend(after[:n])
+                    rest = after[n + 2:]
+
+                assert bytes(received_pcm) == expected_prefix_pcm
+                stub.release_empty.set()
+
+                tail = bytearray(rest)
+                while part := sock.recv(65536):
+                    tail.extend(part)
+                assert not bytes(tail).endswith(b"0\r\n\r\n"), f"raw stream ended cleanly: {bytes(tail)!r}"
+        finally:
+            stub.release_empty.set()
+            stub.release_empty = None

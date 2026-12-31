@@ -11,6 +11,7 @@ snapshot; bit-exactness against the reference lives in the parity harness, not h
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import os
@@ -26,6 +27,9 @@ from mstar.engine.resources.runner import StepRunner
 from mstar.engine.resources.step import StepContext
 from mstar.engine.state import ArrayStep, Segment, SubmoduleStep
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle, build_specs, state_steps
+from mstar.model.chatterbox.config import S3GenHiFTConfig
+from mstar.model.components.token2wav import flow, submodule
+from mstar.model.components.token2wav import model as token2wav_model
 from mstar.model.components.token2wav.flow import FlowKV
 from mstar.model.components.token2wav.keys import Token2WavKeys
 from mstar.model.components.token2wav.model import (
@@ -374,12 +378,57 @@ def test_capacity_and_allocation():
     assert s.hift_speech.shape == (1, HIFT_TAIL)
 
 
+# Every stage, cache family and Euler step of the served model at a 16th of its widths, for the tests on the CPU. No
+# two of the depths are alike, so a cache laid out by the wrong one has the wrong shape here too.
+TINY = dict(TOKEN_DIM=32, ENC_HEADS=2, ENC_HEAD_DIM=16, ENC_BLOCKS=3, ENC_UP_BLOCKS=2,
+            DIT_HIDDEN=32, DIT_HEADS=2, DIT_HEAD_DIM=16, DIT_DEPTH=3, N_TIMESTEPS=2)
+TINY_FAMILIES = {
+    "enc1": dict(num_layers=3, num_heads=2, head_dim=16), "enc2": dict(num_layers=2, num_heads=2, head_dim=16),
+    "dit": dict(num_layers=2 * 3, num_heads=2, head_dim=16),
+}
+
+
+def test_production_cache_families_match_model_dimensions():
+    """The tiny fixture replaces both model constants and CACHE_FAMILIES, so keep one fast unpatched check that the
+    production cache declarations stay aligned with the real model depths and heads."""
+    assert CACHE_FAMILIES["enc1"].num_layers == token2wav_model.ENC_BLOCKS
+    assert CACHE_FAMILIES["enc1"].num_heads == token2wav_model.ENC_HEADS
+    assert CACHE_FAMILIES["enc1"].head_dim == token2wav_model.ENC_HEAD_DIM
+    assert CACHE_FAMILIES["enc2"].num_layers == token2wav_model.ENC_UP_BLOCKS
+    assert CACHE_FAMILIES["enc2"].num_heads == token2wav_model.ENC_HEADS
+    assert CACHE_FAMILIES["enc2"].head_dim == token2wav_model.ENC_HEAD_DIM
+    assert CACHE_FAMILIES["dit"].num_layers == token2wav_model.N_TIMESTEPS * token2wav_model.DIT_DEPTH
+    assert CACHE_FAMILIES["dit"].num_heads == token2wav_model.DIT_HEADS
+    assert CACHE_FAMILIES["dit"].head_dim == token2wav_model.DIT_HEAD_DIM
+
+
+@contextlib.contextmanager
+def _tiny_sizes():
+    """Token2wav at ``TINY``'s sizes, which its modules read by name when they build and when they run."""
+    with pytest.MonkeyPatch.context() as patch:
+        for module in (flow, token2wav_model, submodule):
+            for name in TINY.keys() & vars(module).keys():
+                patch.setattr(module, name, TINY[name])
+        for name, sizes in TINY_FAMILIES.items():
+            patch.setitem(CACHE_FAMILIES, name, CACHE_FAMILIES[name]._replace(**sizes))
+        hift = S3GenHiFTConfig(base_channels=32, f0_cond_channels=32)
+        patch.setattr(token2wav_model, "S3GenHiFTConfig", lambda: hift)
+        patch.setattr(token2wav_model, "VoicePromptEncoder", torch.nn.Identity)  # the tests make their own prompts
+        yield
+
+
 def _labels(start: int, n: int) -> torch.Tensor:
     return torch.arange(start, start + n, dtype=torch.float32)
 
 
+@pytest.fixture
+def tiny_sizes():
+    with _tiny_sizes():
+        yield
+
+
 @pytest.mark.parametrize("p", [10, 30, 50, 151])
-def test_truncation_matches_reference_bookkeeping(p):
+def test_truncation_matches_reference_bookkeeping(tiny_sizes, p):
     """Entries are labelled by when they were written; after every window the slot's valid
     regions must hold the labels the reference's tiled/concatenated caches hold."""
     two_p = 2 * p
@@ -416,7 +465,8 @@ def test_truncation_matches_reference_bookkeeping(p):
         s.enc_kv1[..., s.enc_len1:s.enc_len1 + t, :] = new1[:, None]
         s.enc_kv2[..., s.enc_len2:s.enc_len2 + 2 * t, :] = new2[:, None]
         old = s.dit_kv[..., : s.dit_len, :].clone()
-        s.dit_kv[..., : s.dit_len + 2 * t, :] = torch.cat([new_est[:, None].expand(*old.shape[:-2], -1, 128), old], -2)
+        s.dit_kv[..., : s.dit_len + 2 * t, :] = torch.cat(
+            [new_est[:, None].expand(*old.shape[:-2], -1, old.shape[-1]), old], -2)
         s.enc_len1 += t
         s.enc_len2 += 2 * t
         s.dit_len += 2 * t
@@ -424,7 +474,7 @@ def test_truncation_matches_reference_bookkeeping(p):
         assert s.enc_len2 == ref_conf2.shape[0] == ref_tiled.shape[0]
         assert torch.equal(s.enc_kv1[0, 0, 0, : s.enc_len1, 0], ref_tiled[: ref_tiled.shape[0] // 2])
         assert torch.equal(s.enc_kv2[0, 0, 0, : s.enc_len2, 0], ref_conf2)
-        assert torch.equal(s.dit_kv[3, 5, 1, 2, : s.dit_len, 7], ref_est)
+        assert torch.equal(s.dit_kv[-1, -1, 1, 1, : s.dit_len, 7], ref_est)
         assert s.enc_len1 <= cap.enc_25hz and s.enc_len2 <= cap.frames_50hz and s.dit_len <= cap.frames_50hz
 
 
@@ -455,15 +505,36 @@ def test_fade_in_out_blends_in_float64():
     assert torch.equal(out[..., :4], want) and torch.equal(out[..., 4:], a[..., 4:])
 
 
-@pytest.fixture(scope="module")
-def random_token2wav():
+def _random_token2wav(std: float) -> Token2Wav:
     torch.manual_seed(0)
     model = Token2Wav().eval()
     with torch.no_grad():
         for p in model.parameters():
-            p.normal_(0, 0.02)
+            p.normal_(0, std)
         model.flow.decoder.rand_noise.normal_()
     return model
+
+
+@pytest.fixture(scope="module")
+def _tiny_token2wav():
+    with _tiny_sizes():
+        return _random_token2wav(0.08)  # the served sizes' 0.02 at a 16th of the fan-in: layers of the same gain
+
+
+@pytest.fixture(scope="module")
+def _served_token2wav():
+    return _random_token2wav(0.02)
+
+
+@pytest.fixture
+def random_token2wav(request):
+    """Token2wav on random weights: tiny on the CPU, and at the served sizes for a test's ``cuda`` case, whose fused
+    kernels and tolerances are for those."""
+    if getattr(request.node, "callspec", None) and request.node.callspec.params.get("device") == "cuda":
+        yield request.getfixturevalue("_served_token2wav")
+        return
+    with _tiny_sizes():
+        yield request.getfixturevalue("_tiny_token2wav")
 
 
 def test_stream_shapes_and_capacity_independence(random_token2wav):

@@ -176,7 +176,12 @@ def compiled(fn: Callable[..., Any], dynamic_args: tuple[int, ...] = ()) -> Call
     count) is marked dynamic on every call, so ``fn`` compiles once for every
     count with its other dims static. Marked per call, since a call inside a
     captured forward inherits the runner's ``dynamic=False``, which would
-    otherwise compile it once per bucket."""
+    otherwise compile it once per bucket.
+
+    With no accelerator in the process, ``fn`` itself: the helpers compile to save
+    kernel launches, and a C++ build of each costs a CPU run far more than it saves."""
+    if current_platform.is_cpu():
+        return fn
     options = deterministic_inductor_options()
     run = with_inductor_overrides(torch.compile(fn, options=options or None))
     if not dynamic_args:

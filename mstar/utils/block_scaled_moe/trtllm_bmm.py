@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vLLM 01aeb8a vllm/models/inkling2/nvidia/ops/trtllm_bmm.py
-"""TRT-LLM-gen batched expert GEMMs (FlashInfer cubins) for the Inkling2 MoE.
+"""TRT-LLM-gen batched expert GEMMs (FlashInfer cubins) for the block-scaled MoE.
 
 The GEMMs read expert-sorted activation rows whose expert segments are padded
 to the token tile, with block scales in the R8c4 (tile < 128) or R128c4 layout
@@ -78,7 +78,7 @@ def check_cubins() -> None:
 
     if cubin_set() != CUBIN_SET:
         raise RuntimeError(
-            f"Inkling 2's NVFP4 / MXFP8 experts need flashinfer-python==0.7.6.post1 (with flashinfer-cubin of the "
+            f"NVFP4 / MXFP8 experts need flashinfer-python==0.7.6.post1 (with flashinfer-cubin of the "
             f"same version): their TRT-LLM-gen GEMMs are in its cubin set {CUBIN_SET}, and the installed flashinfer "
             f"{flashinfer.__version__} has {cubin_set()}"
         )
@@ -183,7 +183,7 @@ def expert_plan(
                 kernels.append(index)
                 break
         else:
-            raise AssertionError(f"no Inkling2 expert GEMM for {(n, k)}, tile {tile}")
+            raise AssertionError(f"no expert GEMM for {(n, k)}, tile {tile}")
     return ExpertPlan(capability, tile, max_ctas, (kernels[0], kernels[1]))
 
 
