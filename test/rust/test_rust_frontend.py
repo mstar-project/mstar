@@ -6,7 +6,10 @@ extension is installed and the server binary is built
 (``cargo build --release`` in ``rust/server/``)."""
 import base64
 import contextlib
+import itertools
 import json
+import os
+import random
 import socket
 import sysconfig
 import tempfile
@@ -108,10 +111,27 @@ class _StubAPIServer:
             self.aborted.append(key)
 
 
+def _worker_ports():
+    """This pytest worker's own ports, round and round from a random one. They are below the range the kernel picks from
+    for outgoing connections and ``bind(0)`` (32768 up, on Linux), so nothing else of the run takes one between
+    ``_free_port`` letting it go and mstar-server binding it. Extra disjoint slots beyond ``count`` keep replacement
+    xdist workers (``gwN`` with N >= count) off live workers' port ranges."""
+    count = max(1, int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")))
+    slots = max(count, 20)
+    worker = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw")) % slots
+    share = max(1, 20000 // slots)
+    first = random.randrange(share)
+    return (12000 + worker * share + (first + i) % share for i in itertools.count())
+
+
+_PORTS = _worker_ports()
+
+
 def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    for port in _PORTS:
+        with contextlib.suppress(OSError), socket.socket() as s:
+            s.bind(("127.0.0.1", port))
+            return port
 
 
 def _wait_healthy(port, timeout=15):

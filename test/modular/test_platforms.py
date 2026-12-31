@@ -455,6 +455,23 @@ if {available}:
     subprocess.run([sys.executable, "-c", code], env={**os.environ, "TORCHINDUCTOR_COMPILE_THREADS": "2"}, check=True)
 
 
+@pytest.mark.parametrize(("platform", "compiles"), [
+    (CudaPlatform(), True), (RocmPlatform(), True), (XpuPlatform(), True), (CpuPlatform(), False),
+], ids=repr)
+def test_a_resource_helper_compiles_only_with_an_accelerator(monkeypatch, platform, compiles):
+    from mstar.platforms import compile as platform_compile
+
+    def helper(x):
+        return x + 1
+
+    compiled = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: compiled.append(kwargs) or fn)
+    monkeypatch.setattr(platform_compile, "current_platform", platform)
+    assert platform_compile.compiled(helper, dynamic_args=(0,))(torch.ones(2)).tolist() == [2, 2]
+    assert compiled == [{"options": platform_compile.deterministic_inductor_options() or None}] * compiles, (
+        "a GPU run would launch a kernel per op, or a CPU run wait for a C++ build of every helper")
+
+
 # MIOpen split-K conv determinism + StaticTritonLauncher workaround on ROCm
 ROCM_ZERO_DEFAULTS = (
     "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC",

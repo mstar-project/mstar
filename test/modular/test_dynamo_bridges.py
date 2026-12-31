@@ -1,7 +1,6 @@
 """Unit tests for the Dynamo request bridges (body translation and the
 realtime event translation against a seam double — no server, no Dynamo
-runtime). The registration mapping tests skip when the ai-dynamo bindings
-aren't installed."""
+runtime). What needs the ai-dynamo bindings is in test_dynamo_registration_smoke.py."""
 
 import asyncio
 import base64
@@ -129,49 +128,6 @@ def test_speech_body_codec_survives_and_url_rejected():
     assert args.text == "hi" and args.model_kwargs["voice"] == "tara"
     with pytest.raises(ValueError, match="media store"):
         _speech_body({"input": "x", "data_source": "url"})
-
-
-def test_model_type_mapping():
-    pytest.importorskip("dynamo.llm")
-    from mstar.api_server.openai.adapters import get_adapter
-    from mstar.integrations.dynamo.worker import _model_type
-
-    # The pyo3 ModelType has no __eq__; compare the flag-set string form.
-    assert str(_model_type(get_adapter("bagel"))) == "chat,images"
-    assert str(_model_type(get_adapter("orpheus"))) == "audios"
-    assert str(_model_type(get_adapter("qwen3_omni"))) == "chat,audios"
-    # cosmos3's video surface registers on its own endpoint, not in this mask
-    assert str(_model_type(get_adapter("cosmos3"))) == "images"
-    assert get_adapter("cosmos3").supports_videos
-
-
-def test_an_asr_model_registers_a_transcriptions_endpoint(tmp_path):
-    pytest.importorskip("dynamo.llm")
-    from mstar.integrations.dynamo.worker import _surfaces
-
-    (surface,) = _surfaces(SimpleNamespace(upload_dir=tmp_path), "whisper_large", "whisper")
-    assert surface.suffix == "_transcriptions"
-    assert str(surface.model_type) == "transcriptions"
-    assert surface.handler.__func__ is RequestBridge.transcriptions
-    assert not surface.bidirectional
-
-
-def test_every_model_with_an_adapter_surface_registers(tmp_path):
-    """A model whose only surface the worker doesn't register would exit after
-    loading, as the ASR models did."""
-    pytest.importorskip("dynamo.llm")
-    from mstar.integrations.dynamo.worker import _surfaces
-
-    flags = ("supports_chat", "supports_speech", "supports_images", "supports_videos",
-             "supports_realtime", "supports_transcriptions")
-    for name, adapter in ADAPTER_REGISTRY.items():
-        if any(getattr(adapter, flag, False) for flag in flags):
-            assert _surfaces(SimpleNamespace(upload_dir=tmp_path), name, name), name
-    # the models served before keep the surfaces they had
-    for name, suffixes in {"qwen3_omni": ["", "_realtime"], "cosmos3": ["", "_videos"],
-                           "orpheus": [""], "pi05": ["_tensor"]}.items():
-        surfaces = _surfaces(SimpleNamespace(upload_dir=tmp_path), name, name)
-        assert [s.suffix for s in surfaces] == suffixes, name
 
 
 def test_realtime_surface_flags():

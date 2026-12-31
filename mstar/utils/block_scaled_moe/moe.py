@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vLLM 01aeb8a vllm/models/inkling2/nvidia/ops/moe.py (without the sequence-parallel combine push)
-"""Inkling2 MoE kernels: top-k gate, the tile-padded expert row layout of the
+"""The MoE kernels: top-k gate, the tile-padded expert row layout of the
 expert GEMMs (`trtllm_bmm`) with the activations quantized into it, and the
 top-k combine.
 """

@@ -260,6 +260,9 @@ class CommandAPlusModel(Model):
         if ids.dtype not in (torch.int32, torch.int64) or bool(((ids < 0) | (ids >= self.config.vocab_size)).any()):
             raise ValueError("Prompt token IDs must be integers within the vocabulary")
         result = {"text_inputs": [ids.to(dtype=torch.long)]}
+        if tensors.get("image_inputs"):
+            # Raw uploads are spent once tiled into pixel_values; drop them before SHM staging.
+            result["image_inputs"] = []
         if pixel_values:
             result["pixel_values"] = pixel_values
         # Image rows are not keyed by the placeholder ids they replace.
