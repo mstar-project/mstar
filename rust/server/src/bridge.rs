@@ -298,6 +298,8 @@ pub struct Bridge {
     next_sub: AtomicU64,
     /// Where the API server's `served` pushes land (`Bridge::serve_models`).
     served: Arc<std::sync::OnceLock<Arc<crate::served_models::ServedModels>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    demux: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Bridge {
@@ -313,9 +315,20 @@ impl Bridge {
         let routes_r = routes.clone();
         let served = Arc::new(std::sync::OnceLock::new());
         let served_r = served.clone();
-        std::thread::spawn(move || Self::demux_loop(mbox_r, routes_r, served_r));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_r = stop.clone();
+        let demux = Some(std::thread::spawn(move || {
+            Self::demux_loop(mbox_r, routes_r, served_r, stop_r)
+        }));
 
-        Ok(Self { mbox, routes, next_sub: AtomicU64::new(1), served })
+        Ok(Self {
+            mbox,
+            routes,
+            next_sub: AtomicU64::new(1),
+            served,
+            stop,
+            demux,
+        })
     }
 
     /// Keep `served` up to date with the API server's served LoRA adapters, which
@@ -329,9 +342,10 @@ impl Bridge {
         mbox: Arc<RawZmqCommunicator>,
         routes: Arc<Routes>,
         served: Arc<std::sync::OnceLock<Arc<crate::served_models::ServedModels>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
     ) {
-        loop {
-            let Some(payload) = mbox.recv_timeout(Duration::from_millis(500)) else {
+        while !stop.load(Ordering::Relaxed) {
+            let Some(payload) = mbox.recv_timeout(Duration::from_millis(50)) else {
                 continue;
             };
             let msg = match rmp_serde::from_slice::<Inbound>(&payload) {
@@ -642,6 +656,15 @@ impl Bridge {
             let _ = self.mbox.send("bridge", &payload);
         }
         self.routes.lock().expect("routes lock").remove(sub);
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(demux) = self.demux.take() {
+            let _ = demux.join();
+        }
     }
 }
 

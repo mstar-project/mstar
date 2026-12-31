@@ -77,7 +77,7 @@ from mstar.engine.resources.step import (
 from mstar.engine.state.adapters import StateSetup, node_handles
 from mstar.engine.state.analysis import host_field_holders, split_read_problems
 from mstar.engine.state.calls import SamplerHandle
-from mstar.engine.state.contract import Array
+from mstar.engine.state.contract import Array, SampleStep
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.engine.verify_cut import SpecCounts, VerifyCut
 from mstar.graph.runtime.base import GraphRuntime
@@ -520,6 +520,9 @@ class ExecutingBatch:
     # rids whose whole walk this node's resources already hold. They run no
     # forward, but their node still completes so the request reaches its next walk.
     cached_rids: set[str] = field(default_factory=set)
+    # rids whose sampled token the model throws away (`SampleStep.kept_rows`):
+    # each part of a prompt samples one, and only the last part's counts
+    discarded_rids: set[int] = field(default_factory=set)
     # rid -> error, for per-rid stages that raised. The rid leaves the batch;
     # the rest of it runs.
     failed_requests: dict[int, str] = field(default_factory=dict)
@@ -1091,12 +1094,12 @@ class Engine:
                                 "startup log says why)")
             elif hosted := planner.host_planned(walk):
                 problems.append(f"its captures {hosted} still plan a resource on the host")
-            if runner is None or runner.max_batch_size_for(walk) is None:
+            cap = None if runner is None else runner.max_batch_size_for(walk)
+            if cap is None:
                 problems.append("a batch past its captures runs eager, on the host's lengths")
-            elif dropped := [key for key in runner.dropped_buckets if key.graph_walk == walk]:
-                # the scheduler still admits up to the sizes configured, and a batch with no capture runs eager
-                problems.append(f"its captures {dropped} failed, so a batch of their size runs eager, on the host's "
-                                "lengths")
+            elif not runner.captures_batch(walk, cap):
+                dropped = [key for key in runner.dropped_buckets if key.graph_walk == walk]
+                problems.append(f"its captures {dropped} failed, so a batch of {cap} runs eager, on the host's lengths")
             if self._graph_runtime is not None and self._graph_runtime.schedules_tp_serially(node_name):
                 # a parallel node's next step is planned during this one only by a leader under TP async scheduling
                 # (`Speculator.can_speculate`); at lag 2 each correction would wait a commit for nothing
@@ -2076,14 +2079,14 @@ class Engine:
 
         ``skip_rids`` names rows whose sampled token is not a real sample -- a
         prompt's non-final chunk -- so keying the chain on it would key a
-        token the request never generated.
+        token the request never generated. ``batch.discarded_rids`` are skipped too.
         """
         keys = self._runner.prefix_chain_keys(batch.node_name)
         if not keys:
             return
         rids = batch.request_ids
-        if skip_rids:
-            rids = [rid for rid in rids if rid not in skip_rids]
+        if skip_rids or batch.discarded_rids:
+            rids = [rid for rid in rids if rid not in skip_rids and rid not in batch.discarded_rids]
             if not rids:
                 return
         # The batch call keys each row under its own walk, so a combined-walk
@@ -2853,6 +2856,9 @@ class Engine:
                 step.commit_calls()
                 self._runner.commit(step)
                 batch.committed = step
+                for declared in step.state.values():
+                    if isinstance(declared, SampleStep) and declared.kept_rows is not None:
+                        batch.discarded_rids.update(set(ctx.request_ids) - declared.kept_rows)
                 if submodule_mgmt.resident is not None:
                     submodule_mgmt.resident.commit(step, ctx)
                 else:
@@ -3366,6 +3372,12 @@ class Engine:
         cg_runner = submodule_mgmt.accelerator_graph_runner
         return cg_runner is not None and cg_runner.captures_walk(graph_walk)
 
+    def step_capacity(self, node_name: str, graph_walk: str) -> tuple[int, ...] | None:
+        return self._submodules[node_name].submodule.step_capacity(graph_walk)
+
+    def step_load(self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo) -> tuple[int, ...]:
+        return self._submodules[node_name].submodule.step_load(graph_walk, request_info)
+
     def capture_group(
         self, node_name: str, graph_walk: str, request_id: int,
         request_info: CurrentForwardPassInfo,
@@ -3454,9 +3466,8 @@ class Engine:
         """Most requests this node will take in one step, or None for no cap.
 
         Two sources: what the submodule says it can batch, and the largest
-        bucket this walk has a capture config for, captured or not — past it a
-        step runs eager at a size the capture budget never measured, so the
-        scheduler splits instead. Splitting is the scheduler's job, not the
+        batch its captures should take (``max_batch_size_for``) — past it a
+        step runs eager, so the scheduler splits instead. Splitting is the scheduler's job, not the
         engine's: the pieces then pipeline like any other batch instead of
         running back to back.
         """

@@ -518,15 +518,17 @@ def test_a_conv_needs_exactly_one_linear_attention_update_to_run_inside(monkeypa
         build_specs([_kv(), _gdn(updates=updates)])
 
 
-def test_kernel_settings_set_the_splits_on_the_spec_under_the_key():
-    specs = _by_key(_kv(), _gdn(), kernel_settings={"attn": {"splits": (_SPLIT,)}, "delta": {"splits": (_SPLIT,)}})
-    assert specs["attn"].config.splits == (_SPLIT,)
+def test_kernel_settings_set_the_two_fields_on_the_spec_under_the_key():
+    specs = _by_key(_kv(), _gdn(), kernel_settings={
+        "attn": {"splits": (_SPLIT,), "decode_fmha": True}, "delta": {"splits": (_SPLIT,)},
+    })
+    assert specs["attn"].config.splits == (_SPLIT,) and specs["attn"].config.decode_fmha is True
     assert specs["delta"].config.splits == (_SPLIT,)
 
 
 def test_with_no_kernel_settings_the_fields_keep_their_defaults():
     specs = _by_key(_kv(), _gdn())
-    assert specs["attn"].config.splits == ()
+    assert specs["attn"].config.splits == () and specs["attn"].config.decode_fmha is False
     assert specs["delta"].config.splits == ()
 
 
@@ -536,8 +538,7 @@ def test_with_no_kernel_settings_the_fields_keep_their_defaults():
     ({"conv": {"splits": ()}}, "'conv'"),    # a CausalConv has no spec of its own
     ({"attn": {"backend": "sdpa"}}, "backend"),
     ({"attn": {"sliding_window": 4}}, "sliding_window"),
-    ({"attn": {"decode_fmha": True}}, "decode_fmha"),    # the engine picks the decode kernel
-    ({"attn": {"decode_tensor_cores": False}}, "decode_tensor_cores"),
+    ({"delta": {"decode_fmha": True}}, "decode_fmha"),    # only on an Attend read
     ({"delta": {"sm_scale": 1.0}}, "sm_scale"),
 ])
 def test_kernel_settings_refuse_anything_else(settings, word):
@@ -686,8 +687,8 @@ def test_node_resources_are_the_built_specs():
 
 
 def test_node_resources_pass_the_model_kernel_settings():
-    specs = node_resources(_Declaring(_kv(), settings={"attn": {"splits": (_SPLIT,)}}))
-    assert specs[1].config.splits == (_SPLIT,)
+    specs = node_resources(_Declaring(_kv(), settings={"attn": {"decode_fmha": True}}))
+    assert specs[1].config.decode_fmha is True
 
 
 def test_enabled_resources_builds_from_the_declarations():
@@ -697,7 +698,7 @@ def test_enabled_resources_builds_from_the_declarations():
 
 def test_kernel_settings_with_no_declarations_are_refused():
     with pytest.raises(ValueError, match="names no read"):
-        node_resources(_Declaring(settings={"attn": {"splits": (_SPLIT,)}}))
+        node_resources(_Declaring(settings={"attn": {"decode_fmha": True}}))
 
 
 def test_enabled_resources_raises_the_first_problem():
@@ -919,6 +920,27 @@ def test_slot_counts_that_follow_each_other_round_are_refused():
 def test_a_plain_value_refuses_what_a_pool_cant_hold(build, cause):
     with pytest.raises(ValueError, match=cause):
         build_specs([build()])
+
+
+def test_kernel_settings_picks_a_kept_reads_decode_kernel_and_yaml_overrides_it():
+    specs = build_specs([_kv()], kernel_settings={"attn": {"decode_tensor_cores": False}})
+    assert specs[1].config.decode_tensor_cores is False, "Qwen3-TTS's two query heads per KV head want the CUDA kernel"
+    apply_yaml_overrides(specs, {"resources": {"attn": {"decode_tensor_cores": True}}})
+    assert specs[1].config.decode_tensor_cores is True, "YAML wins over the hook"
+
+
+@pytest.mark.parametrize("field", ["decode_tensor_cores", "decode_fmha"])
+def test_a_kept_reads_decode_setting_takes_the_yaml_paths_check(field):
+    """The string "false" would otherwise be stored as set, and read as true."""
+    with pytest.raises(ValueError, match=rf"Array 'kv': kernel_settings\['attn'\]: {field} must be true or false"):
+        build_specs([_kv()], kernel_settings={"attn": {field: "false"}})
+
+
+def test_decode_tensor_cores_on_a_within_step_read_is_refused():
+    array = Array("a", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=0,
+                  reads={"r": _read(mask=Block(), op=Attend(q_heads=4))})
+    with pytest.raises(ValueError, match=r"Array 'a': kernel_settings\['r'\] sets \['decode_tensor_cores'\]"):
+        build_specs([array], kernel_settings={"r": {"decode_tensor_cores": False}})
 
 
 def test_a_samplers_window_and_top_p_first_reach_its_spec():

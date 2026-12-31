@@ -31,7 +31,6 @@ NOT_CPU_CORE = {
     "test/integration": "needs a GPU and real weights; skips without the checkpoint",
     "test/rocm": "AMD GPU kernel tests, run by hand on a ROCm node (pytest test/rocm)",
     "test/asr": "needs a GPU and real weights; skips without CUDA or the checkpoint",
-    "test/pi05/batch_test.py": "a load-test script named like a test module; it has no tests",
 }
 IGNORE = "--ignore="
 
@@ -93,8 +92,8 @@ def main():
         print(f"CPU smoke selection: {error}", file=sys.stderr)
         return 1
     print(
-        "Mac CPU smoke excludes compiled CPU FlexAttention (requires AVX2) "
-        "and video encoding (PyAV ARM crash); see CONTRIBUTING.md:",
+        "Mac CPU smoke excludes compiled CPU FlexAttention (requires AVX2); "
+        "see CONTRIBUTING.md:",
         file=sys.stderr,
     )
     for path in excluded:

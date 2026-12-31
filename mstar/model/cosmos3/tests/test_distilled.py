@@ -132,6 +132,42 @@ def test_distilled_scheduler_and_sde_step(tmp_path) -> None:
     assert torch.allclose(last, x - SIGMAS[3] * v, atol=1e-6)
 
 
+def test_distilled_step_matches_diffusers_to_the_bit(tmp_path) -> None:
+    """All four steps match diffusers' FlowMatchEulerDiscreteScheduler bit-for-bit,
+    and one sampler serves interleaved requests without cross-request state."""
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    sampler = _distilled_dit(tmp_path)._new_scheduler(len(SIGMAS), torch.device("cpu"))
+    reference = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=1.0, stochastic_sampling=True)
+    reference.set_timesteps(sigmas=list(SIGMAS), device="cpu")
+    want = torch.randn(1, 16, 3, 4, 4, generator=torch.Generator().manual_seed(0))
+    got = want.clone()
+    ours, theirs = torch.Generator().manual_seed(7), torch.Generator().manual_seed(7)
+    for k in range(len(SIGMAS)):
+        v = torch.randn(want.shape, generator=torch.Generator().manual_seed(100 + k))
+        want = reference.step(v, reference.timesteps[k], want, generator=theirs, return_dict=False)[0]
+        got, solver = sampler.step(v, got, k, {}, noise=sampler.noise(got, ours))
+        assert solver == {}
+        assert torch.equal(got, want), f"step {k} left diffusers' update"
+
+    alone = {}
+    for seed in (1, 2):
+        x, gen = torch.ones(1, 16, 2, 4, 4) * seed, torch.Generator().manual_seed(seed)
+        for k in range(len(SIGMAS)):
+            v = torch.randn(x.shape, generator=torch.Generator().manual_seed(100 + k))
+            x, _ = sampler.step(v, x, k, {}, noise=sampler.noise(x, gen))
+        alone[seed] = x
+    xs = {seed: torch.ones(1, 16, 2, 4, 4) * seed for seed in (1, 2)}
+    gens = {seed: torch.Generator().manual_seed(seed) for seed in (1, 2)}
+    for k in range(len(SIGMAS)):
+        for seed in (1, 2):
+            x = xs[seed]
+            v = torch.randn(x.shape, generator=torch.Generator().manual_seed(100 + k))
+            xs[seed], _ = sampler.step(v, x, k, {}, noise=sampler.noise(x, gens[seed]))
+    for seed in (1, 2):
+        assert torch.equal(xs[seed], alone[seed]), "a step count held in the sampler would cross two requests"
+
+
 def test_distilled_i2v_loop_repins_anchor(tmp_path, monkeypatch) -> None:
     """Driven through prepare_inputs / forward for the four steps with a fake
     velocity: the SDE re-noises every frame, and frame 0 is re-pinned to the

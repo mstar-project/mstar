@@ -594,6 +594,9 @@ class Qwen3TTSModel(Model):
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         settings = {
+            # Every checkpoint has two query heads per KV head: the CUDA-core
+            # decode kernel wins, since the tensor-core one pads them to a tile
+            TALKER_ATTN: {"decode_tensor_cores": False},
             # streams being decoded at once, + 1 for the pool's sink slot
             CODEC_STATE: {"max_slots": self.MAX_CODEC_STREAMS + 1},
         }

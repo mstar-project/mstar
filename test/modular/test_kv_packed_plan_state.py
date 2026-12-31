@@ -204,7 +204,7 @@ def test_a_buffer_a_graph_wrote_is_staged_again():
     ))
     state = writes.build(reads, 1, LEASE)["main", 1]
     state.token_to_page[0] = 9
-    writes.forget(LEASE.slot, ("main", 1))
+    writes.forget(LEASE.slot)
     got = writes.build(reads, 1, LEASE)["main", 1]
     assert got.token_to_page.tolist() == [SINK_PAGE] * CAPTURE, "the next step writes a page the graph left there"
 

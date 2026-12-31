@@ -303,6 +303,9 @@ class _Engine:
             return self._max_bs.get(graph_walk)
         return self._max_bs
 
+    def step_capacity(self, node_name, graph_walk):
+        return None
+
     def splits_by_capture_key(self, node_name, graph_walk):
         del node_name, graph_walk
         return True
@@ -663,6 +666,8 @@ def test_a_held_or_removed_backlog_row_waits_without_a_readiness_check(park):
     engine = _Engine(max_bs=8)
     sched = _scheduler(engine)
     if park == "held":
+        # a garbage collection can outlast the 50 ms hold
+        sched.admission.HOLD_BACKOFF_SECONDS = 60.0
         sched.admission.hold(["r0"])
     else:
         sched.lifecycle.pending_removes["r0"] = -1
@@ -1810,6 +1815,47 @@ def test_a_follower_does_not_hold_a_head_back_for_rows_rank_0_has_not_sent():
     assert second is not None and list(second.request_to_worker_graph) == ["t1"]
 
 
+def test_a_chains_step_never_pops_the_tp_follow_fifo():
+    """The chain may drop rows from the batch it takes, and a popped
+    ScheduleTPNode has no re-queue path, so the chain leaves the FIFO alone
+    and FIFO order survives for ``next_batch``."""
+    from mstar.utils.ipc_format import ScheduleTPNode
+
+    sched = make_scheduler(
+        engine_manager=SimpleNamespace(get_engine=lambda name: _Engine(max_bs=8)),
+        parallel_leader_nodes=set(),
+    )
+    manager = _Manager(["r0", "r1", "r2", "r3"])
+    sched.lockstep.enqueue_follow(ScheduleTPNode(node_name=NODE, graph_walk=WALK, request_ids=["r0", "r1"]))
+    sched.lockstep.enqueue_follow(ScheduleTPNode(node_name=NODE, graph_walk=WALK, request_ids=["r2", "r3"]))
+
+    assert _chain(sched, manager, ["r9"])[1] is None
+    assert len(sched.lockstep._follow_fifo) == 2
+
+    first = _next_batch(sched, manager)
+    second = _next_batch(sched, manager)
+    assert list(first.request_to_worker_graph) == ["r0", "r1"]
+    assert list(second.request_to_worker_graph) == ["r2", "r3"]
+    assert len(sched.lockstep._follow_fifo) == 0
+
+
+def test_exclude_target_skips_the_tp_follow_head_and_leaves_it_queued():
+    from mstar.utils.ipc_format import ScheduleTPNode
+
+    sched = make_scheduler(
+        engine_manager=SimpleNamespace(get_engine=lambda name: _Engine(max_bs=8)),
+        parallel_leader_nodes=set(),
+    )
+    manager = _Manager(["r0", "r1"])
+    sched.lockstep.enqueue_follow(ScheduleTPNode(node_name=NODE, graph_walk=WALK, request_ids=["r0", "r1"]))
+
+    assert _next_batch(sched, manager, exclude_target=(NODE, WALK)) is None
+    assert len(sched.lockstep._follow_fifo) == 1
+
+    batch = _next_batch(sched, manager)
+    assert batch is not None and list(batch.request_to_worker_graph) == ["r0", "r1"]
+
+
 def test_an_input_landing_on_a_backlogged_row_does_not_ready_it_again():
     """A backlogged row's node is off its ready queue but not yet running. A
     streamed input arriving for it then re-readied it, the next scan popped it
@@ -2076,6 +2122,70 @@ def test_rows_a_mixed_step_can_hold_in_their_order_keep_it():
 
     assert not pick.ordered
     assert pick.taken == ["b1", "a1", "a2", "a3"]
+
+
+def _loaded_pick(loads: dict[str, tuple[int, ...]], capacity=(8, 4), **candidates) -> StepPick:
+    return FIFOBatchBuilder().pick(StepCandidates(
+        graph_walk=WALK, one_walk=WALK, queued=list(loads), capacity=capacity, load_of=loads.__getitem__,
+        **candidates,
+    ))
+
+
+def test_a_step_takes_the_rows_its_capacity_holds():
+    """Under every limit: "c" is over the first, "d" over the second."""
+    pick = _loaded_pick({"a": (3, 1), "b": (3, 1), "c": (3, 1), "d": (1, 3), "e": (2, 2)})
+
+    assert pick.taken == ["a", "b", "e"]
+
+
+def test_a_row_over_a_steps_capacity_takes_a_step_of_its_own():
+    """First in line it runs, with no other row; behind another it waits."""
+    assert _loaded_pick({"big": (9, 1), "a": (1, 1)}).taken == ["big"]
+    assert _loaded_pick({"a": (1, 1), "big": (9, 1), "b": (1, 1)}).taken == ["a", "b"]
+
+
+def test_a_row_a_step_has_no_room_for_parks_only_if_no_backlog_waited():
+    """Parked it leads the next step. On a step that served a backlog it goes back to its queue, as a row over the
+    cap does, so a backlog under steady arrivals drains and other nodes get their turn."""
+    builder = FIFOBatchBuilder()
+    loads = {"a": (5, 1), "b": (5, 1)}
+
+    result = builder.build_batch(BatchBuildRequest(
+        node_name=NODE, graph_walk=WALK, fresh=_batch(["a", "b"]), pick=_loaded_pick(loads),
+    ))
+    assert list(result.backlog.request_to_worker_graph) == ["b"] and not result.returned
+
+    result = builder.build_batch(BatchBuildRequest(
+        node_name=NODE, graph_walk=WALK, backlog=_batch(["a"]), fresh=_batch(["b"]),
+        pick=_loaded_pick(loads),
+    ))
+    assert result.backlog is None and list(result.returned) == ["b"]
+
+
+def test_the_scheduler_weighs_each_waiting_row_against_the_engines_capacity():
+    engine = _Engine(max_bs=8)
+    engine.step_capacity = lambda node, walk: (8,) if (node, walk) == (NODE, WALK) else None
+    asked = []
+
+    def step_load(node, walk, info):
+        asked.append((node, walk))
+        return (3,)
+
+    engine.step_load = step_load
+    sched = _scheduler(engine)
+    batch = _next_batch(sched, _Manager(["r0", "r1", "r2", "r3"]))
+
+    assert list(batch.request_to_worker_graph) == ["r0", "r1"]
+    assert set(asked) == {(NODE, WALK)}
+
+
+def test_under_arrival_no_row_passes_one_a_step_has_no_room_for():
+    loads = {"a": (5, 1), "b": (5, 1), "c": (1, 1)}
+    pick = _loaded_pick(
+        loads, walk_caps={WALK: 2}, line_order=lambda: LineOrder("abc".index, strict=True),
+    )
+
+    assert pick.taken == ["a"]
 
 
 @pytest.mark.parametrize("order", [StepOrder.TURNS, StepOrder.ARRIVAL])

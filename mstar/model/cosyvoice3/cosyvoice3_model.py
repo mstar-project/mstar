@@ -401,7 +401,7 @@ class CosyVoice3Model(Model):
         return arrays
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        settings: dict[str, dict[str, Any]] = {}
+        settings: dict[str, dict[str, Any]] = {LM_ATTN: {"decode_fmha": True}}
         if self.config.flow_cache_frames:
             settings[FLOW_KV] = {
                 "max_num_pages": self._flow_kv_pages(DEFAULT_FLOW_REQUESTS), "page_size": FLOW_KV_PAGE_FRAMES,
@@ -734,7 +734,7 @@ class CosyVoice3Model(Model):
             reference_tokens(wav.numel(), self.config) if zero_shot else 0,
         )
         return ProcessPromptOutput(
-            {TEXT_INPUTS: [ids], REF_AUDIO: [wav]},
+            {"audio_inputs": [], TEXT_INPUTS: [ids], REF_AUDIO: [wav]},
             {
                 MIN_SPEECH_TOKENS: min_len,
                 MAX_SPEECH_TOKENS: max(max_len, 1),

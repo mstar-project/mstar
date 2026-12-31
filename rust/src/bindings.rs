@@ -266,7 +266,7 @@ impl PySegmentedShmArena {
     }
 
     /// -> (segment_idx, offset); grows by one segment when full (dedicated
-    /// segment for oversized allocations), errors at the max_segments cap.
+    /// segment for oversized allocations), errors at the max_segments or byte cap.
     /// GIL released: the growth path creates + maps a new shm segment
     /// (file create, preallocate, mmap: on the order of 0.1 s per 256 MiB),
     /// which must not stall other Python threads (the serve loop, stream

@@ -232,8 +232,7 @@ class ACRoPEAttention(nn.Module):
         may hold in static GPU buffers updated via .copy_() so the surrounding CUDA
         graph sees the new values.
 
-        Parity with the regular forward was partially validated in
-        test/modular/vjepa2/test_ac_rope_parity.py and more thoroughly in
+        Parity with the regular forward is validated in
         test/modular/vjepa2/test_ac_kv_cache_parity.py.
         """
         if self.state is None:

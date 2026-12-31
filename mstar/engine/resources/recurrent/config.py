@@ -7,6 +7,7 @@ layer, so capacity is a slot count and a fork is a fixed-size copy.
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -52,11 +53,14 @@ class RecurrentBlockConfig:
         return info.resolve_dtype(None, resource_key)
 
     def shard(self, num_shards: int) -> None:
-        from mstar.distributed.utils import divide
-
         shape = list(self._unsharded_shape)
         for dim in self.shard_dims:
-            shape[dim] = divide(self._unsharded_shape[dim], num_shards)
+            if num_shards < 1 or self._unsharded_shape[dim] % num_shards:
+                raise ValueError(
+                    f"recurrent state shape {self._unsharded_shape} cannot be split over "
+                    f"{num_shards} head shards on axis {dim}"
+                )
+            shape[dim] = self._unsharded_shape[dim] // num_shards
         self.shape = tuple(shape)
 
 
@@ -380,6 +384,9 @@ STATE_BLOCKS = ("state", "ssm")
 @dataclass
 class RecurrentStateSpec(NodeResourceSpec):
     config: RecurrentStateConfig
+
+    def check_head_shards(self, shards: int) -> None:
+        deepcopy(self.config).shard(shards)
 
     @property
     def storage(self) -> "Storage":

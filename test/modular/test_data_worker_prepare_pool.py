@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from audio_requirements import WAV_DECODER
 from test_parakeet_model import _snapshot
 
 from mstar.api_server.data_worker import InlineTokens, PreprocessWorkerThread, ResultQueue
@@ -393,6 +394,8 @@ def _speech_model(kind, path):
         model = OmnilingualASRModel.__new__(OmnilingualASRModel)
         model.dtype = torch.float32
         return model
+    if WAV_DECODER is None:
+        pytest.skip("needs soundfile, av, or torchcodec")  # Omnilingual reads a WAV with none of them
     from mstar.model.parakeet.parakeet_model import ParakeetModel
 
     return ParakeetModel(str(_snapshot(path, nemotron=kind == "nemotron")))
@@ -445,7 +448,8 @@ def test_a_speech_model_prepares_each_upload_on_the_pool(kind, tmp_path, monkeyp
         out = want if isinstance(want, ProcessPromptOutput) else ProcessPromptOutput(want, {})
         tensors, metadata = out.new_input_tensors, out.metadata
         for name, values in tensors.items():
-            assert torch.equal(wt.tensor_manager.tensors[rid][name][0], values[0]), (rid, name)
+            stored = wt.tensor_manager.tensors[rid][name]
+            assert len(stored) == len(values) and all(map(torch.equal, stored, values)), (rid, name)
         for key, value in metadata.items():
             assert wt.request_model_kwargs[rid][key] == value, (rid, key)
 

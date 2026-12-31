@@ -102,7 +102,8 @@ def test_graph_and_process_prompt(tmp_path, nemotron):
     out = model.process_prompt(None, ["audio"], ["text"], tensors={"audio_inputs": [torch.zeros(8000)]},
                                language="de")
     tensors = out.new_input_tensors
-    assert tensors.keys() == {"audio"} and tensors["audio"][0].shape == (8000,)
+    assert tensors.keys() == {"audio_inputs", "audio"} and tensors["audio"][0].shape == (8000,)
+    assert tensors["audio_inputs"] == [], "the samples share the upload's memory"
     # the encoder frames of 50 mel frames, as the encoder node will count them, and
     # Nemotron's prompt, both host values for the decode steps
     frames = model.config.encoder.output_lengths(8000 // 160)

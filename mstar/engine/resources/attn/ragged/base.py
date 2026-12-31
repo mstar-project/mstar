@@ -94,17 +94,13 @@ def _build_ragged(
     geometry (``kernels.kernel_rows``) and hand them to the manager. ``cudnn``:
     hand it cuDNN's one row, refused here if cuDNN can't run the geometry."""
     config = spec.config
-    joint = info.joint_comm_group
     # Ulysses hands each rank 1/(TP x SP) of the heads, whatever the node's KV pools store by (its own
     # exchange, not theirs); any other ragged attention, or one whose node never splits
     # (`SeqShardSpec.splits`, so it runs copied), splits them over TP
     ulysses = (
         spec.sp_exchange == "ulysses" and spec.shard_key is not None and info.dependency(spec.shard_key).splits
     )
-    if joint is None:
-        config.shard(1)
-    else:
-        config.shard(head_shards(joint) if ulysses else joint.tp_group.world_size)
+    config.shard(head_shards(info.joint_comm_group, tp_only=not ulysses))
     dtype = info.resolve_dtype(config.dtype, spec.resource_key)
     if cudnn:
         kwargs["kernel_rows"] = cudnn_rows(

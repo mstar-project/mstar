@@ -424,9 +424,9 @@ def test_cuda_never_asks_for_the_rocm_kernels(monkeypatch):
     monkeypatch.setattr(rocm_ragged, "aiter_varlen_unavailable_reason", unexpected_import)
     assert resolve_attn_backend(AttnBackend.AUTO, CPU, 64) is AttnBackend.FLASHINFER
     assert resolve_ragged_attn_backend(RaggedAttnBackend.AUTO, CPU) is RaggedAttnBackend.FLASHINFER
-    assert flashinfer_kwargs(paged(128, 8, 2), "auto") == {"backend": "auto", "decode_tensor_cores": True}
+    assert flashinfer_kwargs(paged(128), "auto") == {"backend": "auto", "decode_tensor_cores": True}
     # the spec's decode kernel choice passes through on CUDA
-    assert flashinfer_kwargs(paged(128, 8, 2), "auto", False)["decode_tensor_cores"] is False
+    assert flashinfer_kwargs(paged(128), "auto", False)["decode_tensor_cores"] is False
 
 
 @pytest.mark.parametrize(
