@@ -967,7 +967,7 @@ def test_window_page_on_colliding_full_page_keeps_tp_ranks_in_lockstep_and_reusa
         kv.remove_request("rep")
 
     # Both ranks evict 12 pages in lockstep; later requests refilling and hitting stay identical.
-    evicted = [kv._evict(12) for kv in ranks]
+    evicted = [kv.evict(12) for kv in ranks]
     assert evicted == [12, 12]
     d = shared[:32] + _tokens(20, seed=13)
     for kv in ranks:

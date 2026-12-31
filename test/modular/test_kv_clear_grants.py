@@ -284,7 +284,7 @@ def _give_back_a_state(kv: KVManager) -> None:
     """Save a NaN recurrent state over every free page, and evict it."""
     kv.enable_prefix_cache(b"root")
     rows = [torch.full((kv._arena.num_free, kv.kv_cache.tensor[:, 0].nbytes // 4), NAN, device=kv.kv_cache.device)]
-    states = kv.keep_states("state", rows)
+    states = kv.prefix_cache.keep_states("state", rows)
     name = states.unfiled(b"writer")
     pages = states.reserve(name)
     states.save(name, pages, rows)
@@ -447,7 +447,7 @@ def test_a_cached_prefix_fetched_from_the_host_overwrites_its_pages_whole(device
     assert kv.offload("a")
     if device == "cuda":
         torch.cuda.synchronize()
-    kv._evict(kv._index.num_pages())
+    kv.evict(kv._index.num_pages())
     kv.remove_request("a")
     kv.kv_cache.tensor[:, kv._arena.free_pages()] = NAN
 

@@ -85,7 +85,7 @@ def test_a_state_is_evicted_whole_and_before_the_kv_page_it_ends_on():
     # the prompt is read again and its state is not, so the state is the older of the two
     kv._index.touch(kv._index.pages_for(keys))
     free = kv._arena.num_free
-    kv._evict(states.pages_each)
+    kv.evict(states.pages_each)
     assert states.find(keys[2]) is None and kv._arena.num_free == free + states.pages_each, "part of a state stays"
     assert kv._index.page_for(keys[2]) is not None, "a KV page went before the state filed under it"
     kv._index.assert_evictable()
@@ -106,7 +106,7 @@ def test_a_state_left_behind_goes_first_unless_several_prompts_continue_from_its
     states.touch(left := _saved(kv, states, keys[0]))
 
     states.leave_behind(keys[0], left)
-    kv._evict(states.pages_each)
+    kv.evict(states.pages_each)
 
     assert (states.find(keys[0]) is None, states.find(other) is None) == (prompts == 1, prompts == 2)
     kv.assert_pages_conserved()
@@ -119,11 +119,11 @@ def test_a_kv_page_under_a_leased_state_cannot_be_evicted():
     _saved(kv, states, keys[1])
     length, pages = states.lease("r", keys)
     assert length == 2
-    kv._evict(kv.config.max_num_pages)
+    kv.evict(kv.config.max_num_pages)
     assert states.find(keys[1]) == pages and kv._index.pages_for(keys) == kv._index.pages_for(keys[:2])
     kv.assert_pages_conserved()
     states.release("r", pages)
-    kv._evict(kv.config.max_num_pages)
+    kv.evict(kv.config.max_num_pages)
     assert states.find(keys[1]) is None and not kv._index.num_pages(), "a returned lease still holds its pages"
 
 
@@ -135,7 +135,7 @@ def test_saving_a_state_takes_no_room_from_requests():
     room = kv.pool.room()
     pages = states.reserve(states.unfiled(b"writer"))
     assert kv.pool.room() == room, "the pages reserved for a state are room a request can't take"
-    kv._evict(8)
+    kv.evict(8)
     assert kv._arena.num_free == 8
     # the forward that was writing the state commits after eviction took its pages
     before = kv.kv_cache.tensor.clone()
@@ -238,14 +238,14 @@ def test_evicting_a_page_before_a_state_counts_for_the_requests_that_wait():
     kv = _manager()
     states = kv.prefix_cache.keep_states("state", _rows())
     keys = _cached(kv, list(range(3 * PAGE)))
-    kv._evict(1)
+    kv.evict(1)
     last = kv._arena.acquire(1)
     kv._index.insert(keys[2], last[0], kv._index.page_for(keys[1]))
     kv._arena.release(last)
     _saved(kv, states, keys[2])
     before = kv.pool.index_counts()
 
-    kv._evict(1)
+    kv.evict(1)
 
     assert kv._index.page_for(keys[1]) is None and states.find(keys[2]) is not None
     assert kv.pool.index_counts() != before
@@ -260,10 +260,10 @@ def test_evicting_a_state_counts_for_the_requests_that_wait(rows):
     name = states.unfiled(keys[1])
     states.file(name, states.reserve(name), keys[1])
     before = kv.pool.index_counts()
-    kv._evict(states.pages_each)
+    kv.evict(states.pages_each)
     assert kv.pool.index_counts() != before
     before = kv.pool.index_counts()
-    kv._evict(1)
+    kv.evict(1)
     assert kv.pool.index_counts() == before, "a KV page's eviction can only raise what a request asks for"
 
 
@@ -281,7 +281,7 @@ def test_a_state_still_being_saved_stays_off_the_host_and_eviction_still_finds_e
     states.drop(states.filed(key), pages)
     assert not kv._host_writes._device_only, "the name of every state ever dropped is kept"
     kv.remove_request("a")
-    assert kv._evict(40) == 5
+    assert kv.evict(40) == 5
 
 
 HOST_PAGE = test_kv_host_index.PAGE_SIZE
@@ -344,7 +344,7 @@ def _back(kv: KVManager, rid: str) -> list[int]:
 def test_a_chat_comes_back_from_the_host_with_its_recurrent_state():
     kv, states = _with_host()
     key = _chat_on_host(kv, states, {6: 5.0})[6]
-    kv._evict(40)
+    kv.evict(40)
     assert states.find(key) is None and not kv._index.num_pages()
 
     assert len(_back(kv, "b")) == 6 + states.pages_each
@@ -363,7 +363,7 @@ def test_a_copy_back_ends_at_the_furthest_state_and_takes_what_the_device_lacks(
     if on_device:
         states.drop(states.filed(key), states.find(key))
     else:
-        kv._evict(40)
+        kv.evict(40)
     assert states.find(key) is None and kv._index.num_pages() == on_device
 
     assert len(_back(kv, "b")) == copied + states.pages_each
@@ -373,7 +373,7 @@ def test_a_copy_back_ends_at_the_furthest_state_and_takes_what_the_device_lacks(
 def test_a_second_request_waits_for_the_state_another_brings_back():
     kv, states = _with_host()
     _chat_on_host(kv, states, {6: 1.0})
-    kv._evict(states.pages_each)
+    kv.evict(states.pages_each)
     for rid in ("b", "c"):
         test_kv_host_index._ingest(kv, rid, PROMPT + [7])
         assert not test_kv_host_index._ready(kv, rid)
@@ -423,7 +423,7 @@ def test_a_state_left_behind_is_the_first_to_leave_the_host():
 def test_a_copy_back_that_doesnt_fit_whole_isnt_started():
     kv, states = _with_host()
     _chat_on_host(kv, states, {6: 1.0})
-    kv._evict(40)
+    kv.evict(40)
     # room for the KV pages, and not for the state they need
     held = kv._arena.acquire(kv._arena.num_free - 6 - states.pages_each + 1)
     test_kv_host_index._ingest(kv, "b", PROMPT + [7] * HOST_PAGE)
@@ -437,7 +437,7 @@ def test_a_pool_that_owes_its_pages_doesnt_fetch_a_state_no_hit_could_lease():
     that room, the state would be refused at the hit and the prompt computed after all."""
     kv, states = _with_host()
     _chat_on_host(kv, states, {6: 1.0})
-    kv._evict(40)
+    kv.evict(40)
     kv.admission._kept = kv.pool.room() - states.pages_each + 1
     test_kv_host_index._ingest(kv, "b", PROMPT + [7] * HOST_PAGE)
     assert test_kv_host_index._ready(kv, "b") and not kv._cpu_pool.copied_in
@@ -463,7 +463,7 @@ def test_a_state_that_never_reaches_the_host_gives_its_pages_there_back(ends):
     kv.after_output_copy(test_kv_prefix_offload._commit(kv))
     if ends == "evicted mid-copy":
         assert states.filed(key) in kv._host_writes._writing
-        kv._evict(states.pages_each)
+        kv.evict(states.pages_each)
     while kv.start_host_copy() is not None:
         kv._cpu_pool.land()
         kv._host_writes._allowance.refill()
@@ -477,7 +477,7 @@ def test_the_states_of_two_chats_can_land_together(monkeypatch):
     kv, states = _with_host()
     prompts = {"b": PROMPT, "c": [token + 1000 for token in PROMPT]}
     keys = [_chat_on_host(kv, states, {6: 1.0}, prompt)[6] for prompt in prompts.values()]
-    kv._evict(40)
+    kv.evict(40)
     for rid, prompt in prompts.items():
         test_kv_host_index._ingest(kv, rid, prompt + [7])
         assert not test_kv_host_index._ready(kv, rid)
@@ -492,7 +492,7 @@ def test_the_states_of_two_chats_can_land_together(monkeypatch):
 def test_a_state_that_comes_back_after_its_request_left_is_still_filed():
     kv, states = _with_host()
     key = _chat_on_host(kv, states, {6: 1.0})[6]
-    kv._evict(states.pages_each)
+    kv.evict(states.pages_each)
     test_kv_host_index._ingest(kv, "b", PROMPT + [7])
     assert not test_kv_host_index._ready(kv, "b")
     kv.remove_request("b")
@@ -513,7 +513,7 @@ def test_a_state_waits_for_the_host_pages_of_copies_under_way():
     kv.after_output_copy(test_kv_prefix_offload._commit(kv))
     assert len(kv._cpu_pool.written_out) == 6 and kv._host_writes.landing
     test_kv_host_index._serve(kv, "a", PROMPT[:HOST_PAGE + 2])
-    key = kv.chain_key("a", "main", 1)
+    key = kv.prefix_cache.chain_key("a", "main", 1)
     pages = states.reserve(states.unfiled(key))
     assert states.file(states.unfiled(key), pages, key)
     states.copy_to_host(states.filed(key))
@@ -536,7 +536,7 @@ def _poisoned_chat_on_host(monkeypatch):
     kv, states = _with_host()
     kv.kv_cache.tensor.fill_(3.0)
     key = _chat_on_host(kv, states, {6: 1.0})[6]
-    kv._evict(40)
+    kv.evict(40)
     monkeypatch.setattr(manager_mod, "_POISON_PAGES", True)
     running, copy_in, land = [], kv._cpu_pool.copy_in, kv._cpu_pool.land
 

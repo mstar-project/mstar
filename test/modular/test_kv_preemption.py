@@ -338,7 +338,7 @@ def test_a_request_holding_a_served_walk_in_its_lease_isnt_chosen():
 
     kv.admission.preempt("o", 1, [RID], [], droppable=lambda rid: False)
     # the older request's growth evicts the pages only the index holds
-    kv._evict(len(kv._index.evictable()))
+    kv.evict(len(kv._index.evictable()))
     answers += [node.walk(IMAGE_WALK, IMAGE), node.walk(TEXT_WALK, len(TAIL))]
 
     assert answers == [len(TEXT), IMAGE, 4 * PAGE_SIZE - len(TEXT) - IMAGE], "a move released the served walk's KV"
@@ -356,7 +356,7 @@ def test_a_request_whose_probe_holds_a_lease_isnt_chosen():
     node.runner.remove_request("seed")
 
     kv.admission.preempt("o", 1, [RID], [], droppable=lambda rid: False)
-    kv._evict(len(kv._index.evictable()))
+    kv.evict(len(kv._index.evictable()))
     node.walk(TEXT_WALK, len(TEXT))
 
     assert node.rope.position(RID, "main") == len(TEXT), "the walk wrote past where its probe had moved the counter"

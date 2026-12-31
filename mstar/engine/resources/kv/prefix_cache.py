@@ -95,11 +95,14 @@ class PrefixCache:
 
     def reopen(self, arena: PageArena, index: PrefixIndex | None, host_writes: HostWrites | None) -> None:
         self._arena, self._index, self._host_writes = arena, index, host_writes
+        for states in self.states.values():
+            states.reopen(arena, index, host_writes)
 
     def keep_states(self, name: str, rows: Sequence[torch.Tensor]) -> StatePages:
         """Keep the saved states of the recurrent pool ``name`` in this pool's pages. ``rows`` are one state's
         tensors."""
-        states = self.states[name] = StatePages(self._kv, name, rows)
+        states = self.states[name] = StatePages(self._kv, self._lock, name, rows)
+        states.reopen(self._arena, self._index, self._host_writes)
         return states
 
     def forget(self, rid: str) -> None:

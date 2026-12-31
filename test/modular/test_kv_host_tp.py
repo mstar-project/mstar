@@ -200,7 +200,7 @@ def test_a_chat_comes_back_from_the_host_on_every_rank():
     ranks.serve("a", _chat(1))
     ranks.copy_all()
     for kv in ranks.ranks:
-        kv._evict(24)
+        kv.evict(24)
         assert not kv._index.num_pages()
 
     ranks.leader.order_host_copies()
@@ -225,7 +225,7 @@ def test_a_copy_one_rank_has_finished_is_dropped_on_both_when_its_page_is_evicte
         ranks.copy(kv)
         if kv is not getattr(ranks, behind):
             ranks.land(kv)
-        kv._evict(1)
+        kv.evict(1)
 
     ranks.copy_all()
 
@@ -240,7 +240,7 @@ def test_a_copy_back_waits_for_a_lease_the_other_ranks_dont_hold():
     ranks.serve("a", _chat(1))
     ranks.copy_all()
     for kv in ranks.ranks:
-        kv._evict(4)
+        kv.evict(4)
     ranks.serve("c", _chat(2))
     ranks.leader.order_host_copies()
     for kv in ranks.ranks:
@@ -380,7 +380,7 @@ def test_a_rank_whose_copy_back_from_the_host_fails_stops():
     ranks.serve("a", _chat(1))
     ranks.copy_all()
     for kv in ranks.ranks:
-        kv._evict(24)
+        kv.evict(24)
         _ingest(kv, "b", _chat(1) + [7])
     ranks.leader._cpu_pool.fetch = lambda *args: 1 / 0
 
@@ -394,7 +394,7 @@ def test_a_chat_cancelled_while_a_late_follower_copies_it_back_leaves_the_ranks_
     ranks.serve("a", _chat(1))
     ranks.copy_all()
     for kv in ranks.ranks:
-        kv._evict(24)
+        kv.evict(24)
         _ingest(kv, "b", _chat(1) + [7])
     assert not ranks.ready("b")
     ranks.send()
@@ -427,7 +427,7 @@ def test_a_follower_with_fewer_copies_than_rank_0_files_stops(move):
     else:
         ranks.copy_all()
         for kv in ranks.ranks:
-            kv._evict(24)
+            kv.evict(24)
             _ingest(kv, "b", _chat(1) + [7])
         assert not ranks.ready("b")
         ranks.send()

@@ -588,7 +588,7 @@ class KVManager(AttentionResource):
                 return trail
             return (*(trail or ()), len(self.pool.allotments), self.admission.earmarked(), len(self._dropped))
 
-    def _evict(self, n: int) -> int:
+    def evict(self, n: int) -> int:
         """`PrefixIndex.evict`, counting the pages it drops that have no copy on the host. Pages still waiting
         for their copy to the host go last."""
         writes = self._host_writes
@@ -3395,7 +3395,7 @@ class KVManager(AttentionResource):
         if pages is None and self._index is not None:
             # cached pages are the only ones that can be given back
             # without failing a request that is already running
-            self._evict(n - self._arena.num_free)
+            self.evict(n - self._arena.num_free)
             pages = self._acquire(n)
         if pages is None and self._counts:
             raise RuntimeError(

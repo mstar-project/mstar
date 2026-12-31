@@ -277,7 +277,7 @@ def _write_ahead(kv: KVManager, rid: str) -> None:
     torch.cuda.synchronize()
     kv.after_output_copy(step)
     _land(kv)
-    kv._evict(kv.config.max_num_pages)
+    kv.evict(kv.config.max_num_pages)
 
 
 @requires_cuda
