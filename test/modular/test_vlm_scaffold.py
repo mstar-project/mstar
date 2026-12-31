@@ -104,6 +104,16 @@ def test_one_media_walk_per_subset_of_encoders():
     assert set(llm.input_names) == {"text_inputs", "vision_embeds", "audio_embeds"}
 
 
+def test_a_nodes_prompt_chunks_cover_every_prompt_walk_and_the_mixed_step():
+    from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
+
+    prompts, mixed = SampledTokenDecoder.prompt_chunks([VISION, AUDIO])
+    assert prompts.chunkable
+    assert {*prompts.walks, "decode"} == set(media_walks(8, [VISION, AUDIO])), "a walk left out runs its prompt whole"
+    assert mixed.walks == (MIXED,)
+    assert prompts.max_batch_tokens == mixed.max_batch_tokens == SampledTokenDecoder.MAX_BATCH_TOKENS
+
+
 def _signals(**counts: int) -> dict[str, list[str]]:
     # the conductor passes tensor handles; their identity is all that matters
     return {name: [f"{name}{i}" for i in range(n)] for name, n in counts.items()}
@@ -480,6 +490,42 @@ def test_glimmer_reads_its_position_off_its_cache():
     # the stream's counter is keyed by the worker's handle, not the wire id
     llm.kv = SimpleNamespace(positions=SimpleNamespace(position=lambda rid, label: {(7, "main"): 5}[rid, label]))
     assert llm.next_position(7) == 5
+
+
+def test_a_glimmer_prompt_cut_inside_its_images_embeds_as_the_whole_prompt_does():
+    """An image that crosses a chunk's end is spliced in by parts, and a part taken from the wrong row would show the
+    model another piece of the image."""
+    from mstar.model.multimodal import splice_media
+
+    llm = _glimmer_llm()
+    llm.kv = SimpleNamespace(positions=SimpleNamespace(position=lambda rid, label: 0))
+    budget = llm.prompt_chunks([VISION])[0].max_batch_tokens
+    # the first image holds the first chunk's last token, and the second the second's
+    runs, n = [(1000, 1500), (3000, 1296)], 2 * budget + 304
+    ids = torch.arange(n)
+    for (start, tokens), edge in zip(runs, (budget, 2 * budget), strict=True):
+        assert start < edge < start + tokens
+        ids[start:start + tokens] = IMAGE_PAD
+    layout = {
+        "offset": [start for start, _ in runs], "tokens": [tokens for _, tokens in runs],
+        "output": ["vision_embeds"] * 2, "grid": [[], []],
+    }
+    fwd_info = SimpleNamespace(request_id="r", rid_handle=0, step_metadata={MEDIA_LAYOUT: layout})
+    media = -torch.arange(1.0, 1 + sum(tokens for _, tokens in runs))[:, None].expand(-1, 8)
+    row = llm.prepare_inputs("prefill_vision", fwd_info, {"text_inputs": [ids], "vision_embeds": [media]})
+
+    def embeds(inputs):
+        return splice_media(
+            inputs.input_ids.float()[:, None].expand(-1, 8), inputs.tensor_inputs[MEDIA_MASK],
+            inputs.tensor_inputs[MEDIA_EMBEDS],
+        )
+
+    chunks = [
+        llm.split_inputs("prefill_vision", fwd_info, row, start, min(start + budget, n))
+        for start in range(0, n, budget)
+    ]
+    assert [chunk.input_seq_len for chunk in chunks] == [budget, budget, 304]
+    assert torch.equal(torch.cat([embeds(chunk) for chunk in chunks]), embeds(row))
 
 
 def _vision_handle(max_segments: int) -> SimpleNamespace:

@@ -102,12 +102,6 @@ class LLMSubmodule(SampledTokenDecoder):
             or os.environ.get("MSTAR_DECODE_BUCKETS", "1,2,4,8,16,32,48,64,96,128")
         ).split(",")
     ]
-    # Tokens a step runs (the model's chunking budget), on a prefill capture
-    # bucket since a step over it pads to the next bucket up. 2048 measured
-    # best on 0.8B-9B: 1024 costs 3-10% throughput in steps and speculation,
-    # 4096 gives back most of the short-prompt TTFT gain and doubles decode
-    # ITL p99 at c48
-    MAX_BATCH_TOKENS = 2048
     # A mixed step captures only the ladder's powers of two and one slack
     # bucket, a decode batch's width above the default budget (2176): where a
     # step's decode rows leave its prompt less than `min_chunk_tokens` of the
@@ -116,9 +110,9 @@ class LLMSubmodule(SampledTokenDecoder):
     # Every (rows, tokens) pair here is one more recompile of the forward all
     # these captures share, and past Dynamo's limit the buckets compiled last
     # run uncompiled inside their graphs. The slack reads the
-    # scaffold's MIXED_CAPTURE_BATCH_SIZES by name (an inherited name isn't in
-    # scope in a class body), so a class that sets its own sets this too.
-    MIXED_SLACK_TOKENS = MAX_BATCH_TOKENS + SampledTokenDecoder.MIXED_CAPTURE_BATCH_SIZES[-1]
+    # scaffold's budget and MIXED_CAPTURE_BATCH_SIZES by name (an inherited name
+    # isn't in scope in a class body), so a class that sets its own sets this too.
+    MIXED_SLACK_TOKENS = SampledTokenDecoder.MAX_BATCH_TOKENS + SampledTokenDecoder.MIXED_CAPTURE_BATCH_SIZES[-1]
     MIXED_TOKEN_BUCKETS = _mixed_token_buckets(PREFILL_TOKEN_BUCKETS, MIXED_SLACK_TOKENS)
 
     def __init__(
