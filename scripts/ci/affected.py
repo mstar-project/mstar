@@ -51,7 +51,6 @@ RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # test/rust imports these helpers and scenarios from test/modular and benchmark
     ("test/modular/api_server_helpers.py", (CPU, INTEROP)),
     ("test/modular/rust_runtime.py", (CPU, INTEROP)),
-    ("test/modular/test_conductor_input_merge.py", (CPU, INTEROP)),
     ("test/modular/test_delivery_chunk_counts.py", (CPU, INTEROP)),
     ("test/modular/test_graph_runtime.py", (CPU, INTEROP)),
     ("test/modular/test_partition_bookkeeping.py", (CPU, INTEROP)),
