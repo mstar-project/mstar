@@ -554,6 +554,11 @@ class MiniCPMOModel(Model):
         )
         input_ids, image_positions, audio_positions = processor.prompt_ids(self.tokenizer, text)
         result: NameToTensorList = {"text_inputs": [input_ids]}
+        # Raw uploads are spent once preprocessed into pixel_values/audio_features; drop before SHM staging.
+        if raw_images:
+            result["image_inputs"] = []
+        if raw_audios:
+            result["audio_inputs"] = []
         metadata: dict[str, Any] = {}
 
         if sliced:

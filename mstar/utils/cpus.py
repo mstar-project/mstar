@@ -473,6 +473,29 @@ def hold_idle(device: Path = _PM_QOS_DEVICE) -> str:
     return f"idle_hold qos: holding {device} at {IDLE_HOLD_US} µs for this server's life"
 
 
+def warn_if_cpu_governor_scales(sysfs_root: Path = _CPU_ROOT) -> None:
+    """Warn if the frequency governor of a CPU is not ``performance``.
+
+    The step threads sleep between handoffs. Thus a different governor can see
+    their cores as idle and decrease the clock. The function is silent if it can
+    read no governor, for example on a VM or on a system that is not Linux."""
+    if sys.platform != "linux":
+        return
+    try:
+        paths = list(sysfs_root.glob("cpu[0-9]*/cpufreq/scaling_governor"))
+    except OSError:
+        return
+    governors = [governor for path in paths if (governor := _read(path))]
+    scaling = [governor for governor in governors if governor != "performance"]
+    if scaling:
+        logger.warning(
+            "CPU frequency governor %s on %d of %d CPUs: it can decrease the clock of cores that it sees as idle, "
+            "which increases latency and decreases throughput. Set `performance` on the host (`cpupower "
+            "frequency-set -g performance`), or under schedutil put `uclampset -m 1024` in front of `mstar serve`",
+            ", ".join(sorted(set(scaling))), len(scaling), len(governors),
+        )
+
+
 # ── building it ─────────────────────────────────────────────────────────────
 
 def deployment_plan(

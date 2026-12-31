@@ -506,11 +506,8 @@ class RecurrentStatePool(Resource):
             if slot is not None:
                 return slot
             kept = self._reserved.get(rid, 0)
-            if (
-                label not in self.config.labels or not self._free
-                or self.num_free_slots - self._kept + bool(kept) <= 0
-            ):
-                # an undeclared label, or every free slot is lent or kept for an admitted request
+            if label not in self.config.labels or not self._free or (not kept and self.num_free_slots <= self._kept):
+                # an undeclared label, or every free slot is lent or kept for another admitted request
                 return None
             if kept:
                 self._kept -= 1
@@ -1202,7 +1199,7 @@ class RecurrentStatePool(Resource):
         rids = {seg.request_id for seg in step.segments or ()}
         with self._lock:
             for key in [k for k in self._restores if k[0] in rids]:
-                restore = self._restores.pop(key)
+                restore = self._restores[key]
                 slot = self._slots.get(key[0], {}).get(key[1])
                 if slot is not None:
                     self._states.load(list(self._slot_rows(slot.index, self._snapshot_blocks)), restore.pages)
@@ -1212,6 +1209,8 @@ class RecurrentStatePool(Resource):
                     self._states.touch(restore.pages)
                     page = restore.tokens // self._kv.config.tokens_per_page
                     self._reached[key] = self._kv.prefix_cache.chain_key(*key, page), restore.pages
+                # listed until here, so the request's removal releases a state whose copy failed
+                del self._restores[key]
                 self._states.release(key[0], restore.pages)
 
     def _save_decode(self, rid: str, label: str, slot: SlotState) -> None:

@@ -409,7 +409,7 @@ def test_every_page_written_ahead_comes_back_byte_for_byte(layout):
     torch.cuda.synchronize()
     kv.after_output_copy(step)
     _land(kv)
-    assert kv._evict(6) == 6
+    assert kv.evict(6) == 6
     _scribble_free(kv)
 
     _ingest(kv, "b", prompt + [7, 8])

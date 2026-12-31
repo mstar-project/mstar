@@ -1323,6 +1323,36 @@ def test_results_report_the_loop_context_from_before_the_completion(tmp_path):
     assert result.body.loop_indices == before
 
 
+def test_the_decode_loop_counts_i_on_its_iteration_i(tmp_path):
+    """A decode loop's counter is i on iteration i, so a sampler's step index
+    can be read off it."""
+    import torch
+
+    loop_name = "decode_loop"
+    section = Loop(
+        name=loop_name,
+        section=GraphNode(
+            name="llm", input_names={"prev_token"},
+            outputs=[
+                GraphEdge(name="prev_token", next_node="llm"),
+                GraphEdge(name="speech_tokens", next_node=EMPTY_DESTINATION),
+            ],
+        ),
+        max_iters=16,
+        outputs=[],
+    )
+    tm, runtime, rid = _build_on_real_manager(section, {"llm"}, tmp_path, loops={loop_name})
+    _ingest(runtime, rid, [GraphEdge(name="prev_token", next_node="llm")])
+    info = _fwd_info("w")
+    for i in range(4):
+        assert _ready(runtime) == [("llm", [rid])], f"iteration {i} should be ready"
+        runtime.update_dynamic_loop_iters({rid: info}, "default")
+        assert info.dynamic_loop_iter_counts[loop_name] == i, f"iteration {i} would sample at another step's index"
+        token = torch.ones(1, dtype=torch.long)
+        _complete(tm, runtime, rid, "llm", {"prev_token": [token], "speech_tokens": [token]},
+                  ["prev_token", "speech_tokens"])
+
+
 def test_cleanup_takes_the_consumed_node_out_of_the_ready_set():
     """Its inputs are gone once consumed, so leaving the name ready would let
     the scheduler pop it again with nothing to run on."""

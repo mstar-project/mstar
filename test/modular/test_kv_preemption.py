@@ -338,7 +338,7 @@ def test_a_request_holding_a_served_walk_in_its_lease_isnt_chosen():
 
     kv.admission.preempt("o", 1, [RID], [], droppable=lambda rid: False)
     # the older request's growth evicts the pages only the index holds
-    kv._evict(len(kv._index.evictable()))
+    kv.evict(len(kv._index.evictable()))
     answers += [node.walk(IMAGE_WALK, IMAGE), node.walk(TEXT_WALK, len(TAIL))]
 
     assert answers == [len(TEXT), IMAGE, 4 * PAGE_SIZE - len(TEXT) - IMAGE], "a move released the served walk's KV"
@@ -356,7 +356,7 @@ def test_a_request_whose_probe_holds_a_lease_isnt_chosen():
     node.runner.remove_request("seed")
 
     kv.admission.preempt("o", 1, [RID], [], droppable=lambda rid: False)
-    kv._evict(len(kv._index.evictable()))
+    kv.evict(len(kv._index.evictable()))
     node.walk(TEXT_WALK, len(TEXT))
 
     assert node.rope.position(RID, "main") == len(TEXT), "the walk wrote past where its probe had moved the counter"
@@ -531,6 +531,36 @@ def _make_room(kv, droppable) -> Victims | None:
         if victims is not None:
             return victims
     return None
+
+
+def test_a_request_whose_reload_doesnt_fit_gives_its_allotment_to_an_older_one_that_waits_for_it():
+    """v is admitted back from the host, and before it is reloaded, g is admitted into the pages that moving v would
+    free. x can't move, so g runs short and waits for x's pages and v's. With x gone, v's allotment was all g still
+    waited for, and v's reload waited for the pages g had reserved."""
+    kv = _pool(growth_room=False)
+    kv._cpu_pool = host._HostPool(16)
+    _running(kv, "r", 8, arrival=0)
+    _running(kv, "v", 2, arrival=3)
+    assert _preempt(kv, "r", _short(kv, "r"), droppable=lambda rid: False).to_host == ["v"]
+    _offload(kv, "v")
+    _remove(kv, "r")
+    _running(kv, "x", 4, arrival=1)
+    assert _admitted(kv, "v")
+    _request(kv, "g", 9, arrival=2, guaranteed=True, decodes=PAGE_SIZE)
+    assert _ready(kv, "g")
+    kv._streams["x"]["main"].step_in_flight = True
+    outcome = _step(kv, "g", 9 * PAGE_SIZE)
+    assert not outcome.ok and _preempt(kv, "g", outcome.reason.pages_short, lambda rid: False).waits
+    _runner(kv).readmit("g", NODE)
+    kv._streams["x"]["main"].step_in_flight = False
+    _remove(kv, "x")
+    assert not _ready(kv, "g") and not kv.can_reload("v")
+
+    victims = _make_room(kv, lambda rid: False)
+
+    assert victims is not None and victims.to_ask == ["v"], "g and v wait for each other"
+    _runner(kv).readmit("v", NODE)
+    assert _ready(kv, "g") and _step(kv, "g", 9 * PAGE_SIZE).ok
 
 
 def test_two_waiting_requests_each_have_room_kept_for_them():
@@ -1954,6 +1984,7 @@ def test_room_the_host_set_aside_stays_when_a_host_fetch_holds_the_cached_pages_
     cpu.index.insert_run(keys, cached, None)
     cpu.arena.release(cached)
     assert cpu.reserve("r", 5)
+    cpu.free_reserved()
 
     cpu.retain_run(keys)
 

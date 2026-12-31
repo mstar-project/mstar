@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from array import array
 from dataclasses import replace
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ from test_kv_prefix_correctness import NODE, PAGE_SIZE, ROOT, WALK
 from test_kv_prefix_layout_lease import ASK, IMAGE, IMAGE_WALK, OTHER_ASK, TEXT, _config, _walks
 from test_kv_prefix_lease import _Holding, _StubTransfer
 from test_resident_delta import _Commit
-from test_tp_async_teardown_order import _rank, _Stop
+from test_tp_async_teardown_order import HOLD_S, _rank, _Stop
+from test_tp_async_teardown_order import _run as _run_worker
 from test_tp_rebuild_land import _Rank
 from test_worker_rebuild import _kept
 
@@ -41,7 +43,7 @@ from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.model.submodule_base import ARNodeInputs, ARNodeSubmodule
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.worker import make_scheduler, make_worker
-from mstar.utils.ipc_format import MoveKind, ScheduleTPNode
+from mstar.utils.ipc_format import MessageSource, MoveKind, RemoveRequest, ScheduleTPNode
 from mstar.worker.worker import Worker
 
 WALKS = {"main": KeyedWalks((WALK, IMAGE_WALK), ("decode",))}
@@ -324,6 +326,57 @@ def test_a_removal_before_a_windows_commit_on_one_rank_leaves_its_free_pages_in_
     assert free[0] != free[1], "the order no longer matters, so no pool needs the worker to wait"
 
 
+def test_a_cancelled_window_hit_waits_for_the_commit_in_flight_on_every_rank(monkeypatch):
+    """"idle" took a hit on a window and ran the rest of its prompt, and it's cancelled while "kept"'s step still has
+    pages to free at its commit. Rank 0's commit comes late and the follower's doesn't, so a teardown that didn't wait
+    would free the two in another order on rank 0."""
+    ranks = leader, follower = _manager(0, window=24, max_num_pages=64), _manager(1, window=24, max_num_pages=64)
+    shared = _tokens(5 * PAGE_SIZE + 3, seed=0)
+    prompt = shared[:5 * PAGE_SIZE] + _tokens(20, seed=1)
+    _cache(ranks, "a", shared)
+    _cache(ranks, "kept", _tokens(40, seed=2))
+    for kv in ranks:
+        kv.remove_request("a")
+        _ingest(kv, "idle", prompt)
+    assert _follow(follower, _send(leader, "idle"))
+    for rank, kv in enumerate(ranks):
+        assert kv._streams["idle"]["main"].lease is not None
+        _run(kv, "idle", prompt)
+        step, torn_down = _step(kv, "kept", 24, "decode"), threading.Event()
+        stamp = {"source": MessageSource.TP_RANK_0, "after_tp_seq": 0} if rank else {}
+        w, _ = _rank(monkeypatch, tp_rank=rank, inbox=[[], [RemoveRequest(request_id="idle", **stamp)]])
+
+        def _tear_down(handle, kv=kv, torn_down=torn_down):
+            kv.remove_request("idle")
+            torn_down.set()
+
+        def _gpu(batch, node_batch, plan_future=None, kv=kv, step=step, torn_down=torn_down, late=rank == 0):
+            if plan_future is not None:
+                plan_future.result()
+            node_batch.launch_started_event.set()
+            if batch.tp_seq == 0:
+                if late:
+                    torn_down.wait(HOLD_S)
+                kv.commit(step, _ctx("kept", "decode"))
+            node_batch.commit_done.set()
+            return {}
+
+        engine = _engine(kv)
+        engine.owes_moves = lambda: False
+        w.engine_manager.get_engine = lambda node, engine=engine: engine
+        w.engine_manager.remove_request, w.executor._body = _tear_down, _gpu
+        _run_worker(w)
+        kv.assert_pages_conserved()
+
+    assert leader._arena.free_pages() == follower._arena.free_pages(), "the next step's pages would differ"
+    for kv in ranks:
+        _ingest(kv, "next", prompt)
+    assert _follow(follower, _send(leader, "next"))
+    for kv in ranks:
+        _run(kv, "next", prompt)
+    assert leader._streams["next"]["main"].pages() == follower._streams["next"]["main"].pages()
+
+
 def test_ranks_evict_alike_however_their_probes_and_commits_interleave():
     ranks = leader, follower = _manager(0, max_num_pages=12), _manager(1, max_num_pages=12)
     x, y, z = (_tokens(2 * PAGE_SIZE + 1, seed=s) for s in (6, 7, 8))
@@ -456,6 +509,28 @@ def test_a_served_walks_lease_stays_when_the_next_walk_wont_run():
     assert leases[0] and [kv._streams["repeat"]["main"].lease for kv in ranks] == leases, (
         "giving back the lease would lose the text walk's KV"
     )
+
+
+def test_a_prompt_that_disagrees_with_its_layout_loses_its_keys_on_every_rank_at_once():
+    """Rank 0 can find that as it measures the prompt, with a lease no other rank has. It gives that one back, and the
+    step drops the layout on every rank."""
+    ranks = leader, follower = _manager(0), _manager(1)
+    shared = _tokens(3 * PAGE_SIZE + 4, seed=0)
+    _cache(ranks, "a", shared)
+    for kv in ranks:
+        _ingest(kv, "b", shared)
+    longer = ARNodeInputs(input_seq_len=len(shared) + 2)
+    assert leader.lease_cached_prefix("b", NODE, WALK)
+
+    assert leader.resolve_cached_prefix("b", NODE, WALK, longer).tokens == 0
+    leader.release_cached_prefix("b", NODE, WALK)
+    assert leader._streams["b"]["main"].chain is not None, "rank 0 dropped the layout before the step that drops it"
+
+    assert _follow(follower, _send(leader, "b"))
+    for kv in ranks:
+        kv.apply_cached_prefix("b", NODE, WALK, longer, kv.resolve_cached_prefix("b", NODE, WALK, longer))
+        assert kv._streams["b"]["main"].chain is None and kv._streams["b"]["main"].lease is None
+        kv.assert_pages_conserved()
 
 
 def test_under_tp_a_stream_keys_its_prompt_only():
@@ -892,7 +967,7 @@ def test_window_page_on_colliding_full_page_keeps_tp_ranks_in_lockstep_and_reusa
         kv.remove_request("rep")
 
     # Both ranks evict 12 pages in lockstep; later requests refilling and hitting stay identical.
-    evicted = [kv._evict(12) for kv in ranks]
+    evicted = [kv.evict(12) for kv in ranks]
     assert evicted == [12, 12]
     d = shared[:32] + _tokens(20, seed=13)
     for kv in ranks:

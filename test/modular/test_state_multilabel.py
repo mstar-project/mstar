@@ -53,7 +53,6 @@ from mstar.engine.resources.kv.plan import group_by_plan_label
 from mstar.engine.resources.kv.rolling import RollingKVConfig, RollingKVSpec
 from mstar.engine.resources.position.config import PositionStep
 from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateConfig, RecurrentStateSpec
-from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
@@ -419,14 +418,13 @@ def test_a_read_on_a_layer_no_read_covers_on_the_walk_raises():
 
 
 def test_kernel_settings_reach_the_shared_spec_and_two_values_for_one_field_are_refused():
-    split = CombinedSplit("mixed", prefill_walks=("prefill",))
-    shared = {"attn": {"splits": (split,)}, "attn_image": {"splits": (split,)}}
+    shared = {"attn": {"decode_tensor_cores": False}, "attn_image": {"decode_tensor_cores": False}}
     specs = build_specs([_per_walk()], kernel_settings=shared)
-    assert next(spec for spec in specs if spec.resource_key == "attn").config.splits == (split,)
+    assert next(spec for spec in specs if spec.resource_key == "attn").config.decode_tensor_cores is False
     with pytest.raises(ValueError, match=r"kernel_settings\['attn'\] and kernel_settings\['attn_image'\] set "
-                                         r"splits to \(CombinedSplit.*\) and \(\), and both reads run on the resource "
+                                         r"decode_tensor_cores to False and True, and both reads run on the resource "
                                          r"'attn', which holds one value"):
-        build_specs([_per_walk()], kernel_settings={**shared, "attn_image": {"splits": ()}})
+        build_specs([_per_walk()], kernel_settings={**shared, "attn_image": {"decode_tensor_cores": True}})
 
 
 # An add a read takes k and v from
@@ -710,3 +708,9 @@ def test_a_paged_pool_with_no_layout_holds_one_stream_of_its_max_len_a_request()
         "3 concurrent requests (max_concurrent_requests) need 13 pages of resources.t3_kv (4 per request and the sink "
         "page), which has 9; raise max_num_pages, or lower max_concurrent_requests or the tokens a request may hold"
     )
+
+
+def test_a_setting_refused_on_a_shared_spec_names_the_read_it_was_set_under():
+    with pytest.raises(ValueError, match=r"Array 'kv': kernel_settings\['attn_image'\]: decode_tensor_cores must be "
+                                         r"true or false"):
+        build_specs([_per_walk()], kernel_settings={"attn_image": {"decode_tensor_cores": "false"}})

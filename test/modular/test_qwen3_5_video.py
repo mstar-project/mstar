@@ -36,16 +36,14 @@ from mstar.model.multimodal import (
 )
 from mstar.model.qwen3_5.video import (
     expand_video_pads,
-    ffmpeg_unavailable,
     group_timestamps,
+    torchcodec_unavailable,
 )
 
 transformers = pytest.importorskip("transformers")
 
-# transformers 5.10 changed how Qwen3VLProcessor lays out a video: it replaces
-# only the pad and keeps the template's outer sentinels (vLLM and SGLang do the
-# same); earlier versions replaced the whole triple. mstar follows >= 5.10, and
-# `Qwen3_5Model` (for `get_rope_index`) only exists from 5.x.
+# Qwen3VLProcessor owns the outer video wrapper. Compare against its installed
+# behavior, including versions that collapse the wrapper before expansion.
 _NEW_LAYOUT = int(transformers.__version__.split(".")[0]) >= 6 or tuple(
     int(v) for v in transformers.__version__.split(".")[:2]
 ) >= (5, 10)
@@ -60,19 +58,29 @@ SPECIAL_TOKENS = [
     "<think>", "</think>",
 ]
 
-# What Qwen3.5's template does with content parts, and nothing else.
+# What Qwen3.5's template does with content parts (or bare strings), system-message
+# placement, and enable_thinking.
 CHAT_TEMPLATE = (
     "{%- for message in messages -%}"
+    "{%- if loop.index0 > 0 and message.role == 'system' -%}"
+    "{{ raise_exception('System message must be at the beginning.') }}"
+    "{%- endif -%}"
     "{{ '<|im_start|>' + message.role + '\n' }}"
+    "{%- if message.content is string -%}{{ message.content }}"
+    "{%- else -%}"
     "{%- for item in message.content -%}"
     "{%- if item.type == 'image' -%}{{ '<|vision_start|><|image_pad|><|vision_end|>' }}"
     "{%- elif item.type == 'video' -%}{{ '<|vision_start|><|video_pad|><|vision_end|>' }}"
     "{%- elif item.type == 'text' -%}{{ item.text }}"
     "{%- endif -%}"
     "{%- endfor -%}"
+    "{%- endif -%}"
     "{{ '<|im_end|>\n' }}"
     "{%- endfor -%}"
-    "{%- if add_generation_prompt -%}{{ '<|im_start|>assistant\n<think>\n' }}{%- endif -%}"
+    "{%- if add_generation_prompt -%}"
+    "{{ '<|im_start|>assistant\n' }}"
+    "{%- if enable_thinking is defined and enable_thinking is true -%}{{ '<think>\n' }}{%- endif -%}"
+    "{%- endif -%}"
 )
 
 # The released checkpoints' processor configs (Qwen/Qwen3.5-0.8B).
@@ -214,7 +222,7 @@ def sampled(video: torch.Tensor, fps: float, video_processor) -> tuple[torch.Ten
     (`test_mp4_matches_processor` checks the decode itself)."""
     from transformers.video_utils import VideoMetadata
 
-    from mstar.model.base import video_metadata_dict
+    from mstar.model.components.media_io import video_metadata_dict
 
     metadata = VideoMetadata(total_num_frames=video.shape[0], fps=fps)
     indices = video_processor.sample_frames(
@@ -330,17 +338,26 @@ def test_the_position_resample_matches_interpolate(grid):
 
 
 def test_expand_video_pads_writes_a_triple_per_group():
-    text = "a<|vision_start|><|video_pad|><|vision_end|>b<|video_pad|>c"
-    out = expand_video_pads(
-        text, "<|video_pad|>", "<|vision_start|>", "<|vision_end|>", [[0.25, 1.5], [3.0]],
+    # Check the per-video text passed to the processor without a tokenizer or a pixel pass.
+    def replace(texts, *, videos_replacements):
+        (text,) = texts
+        first, *tails = text.split("<|video_pad|>")
+        pairs = zip(videos_replacements, tails, strict=True)
+        return [first + "".join(replacement + tail for replacement, tail in pairs)], {}
+
+    processor = SimpleNamespace(
+        video_token="<|video_pad|>", vision_start_token="<|vision_start|>",
+        vision_end_token="<|vision_end|>", get_text_with_replacements=replace,
     )
+    text = "a<|video_pad|>b<|video_pad|>c"
+    out = expand_video_pads(text, processor, [[0.25, 1.5], [3.0]])
     assert out == (
-        "a<|vision_start|><0.2 seconds><|vision_start|><|video_pad|><|vision_end|>"
-        "<1.5 seconds><|vision_start|><|video_pad|><|vision_end|><|vision_end|>b"
+        "a<0.2 seconds><|vision_start|><|video_pad|><|vision_end|>"
+        "<1.5 seconds><|vision_start|><|video_pad|><|vision_end|>b"
         "<3.0 seconds><|vision_start|><|video_pad|><|vision_end|>c"
     )
     with pytest.raises(ValueError, match="2 video placeholders for 1 videos"):
-        expand_video_pads(text, "<|video_pad|>", "<|vision_start|>", "<|vision_end|>", [[0.0]])
+        expand_video_pads(text, processor, [[0.0]])
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +374,22 @@ def normalized(model, patches: torch.Tensor) -> torch.Tensor:
     encoder._pixel_normalizer = model.pixel_normalizer()
     assert patches.dtype == torch.uint8
     return VisionEncoderSubmodule._normalize(encoder, patches)
+
+
+@needs_new_layout
+def test_wrapped_and_bare_video_pads_in_one_prompt_match_processor(processor):
+    text = "a<|vision_start|><|video_pad|><|vision_end|>b<|video_pad|>c"
+    clip = torch.zeros((4, 3, 32, 32), dtype=torch.uint8)
+    ref = processor(
+        text=[text], videos=[clip, clip],
+        video_metadata=[{"total_num_frames": 4, "fps": 2.0} for _ in range(2)], return_tensors="pt",
+    )
+    # Each four-frame clip has two groups centered at 0.25 and 1.25 seconds.
+    expanded = expand_video_pads(text, processor, [[0.25, 1.25], [0.25, 1.25]])
+    _, h, w = ref["video_grid_thw"][0].tolist()
+    pads = h * w // processor.video_processor.merge_size**2
+    ids = processor.tokenizer(expanded.replace("<|video_pad|>", "<|video_pad|>" * pads), return_tensors="pt")
+    assert torch.equal(ids["input_ids"], ref["input_ids"])
 
 
 @needs_new_layout
@@ -473,7 +506,7 @@ def test_image_prompts_share_the_text_prompts_budget(model):
 def test_mp4_matches_processor(model, processor, tmp_path):
     """The decode itself: an mp4 through `load_video`, against the processor
     reading the same file."""
-    if reason := ffmpeg_unavailable():
+    if reason := torchcodec_unavailable():
         pytest.skip(f"torchcodec with FFmpeg is the decoder under test; {reason}")
     av = pytest.importorskip("av")
 
@@ -742,7 +775,7 @@ def test_a_bad_layout_is_refused_before_the_video_is_preprocessed(model, monkeyp
 def test_an_undecodable_video_is_a_client_error(model, tmp_path):
     """A corrupt upload is the client's input: ValueError (a 400), not the
     decoder's RuntimeError (a 500)."""
-    if reason := ffmpeg_unavailable():
+    if reason := torchcodec_unavailable():
         pytest.skip(f"torchcodec with FFmpeg is the decoder under test; {reason}")
     from mstar.model.qwen3_5.video import sample_video
 
@@ -770,7 +803,7 @@ def _header_only_loader(monkeypatch, height, width, total=600, fps=30.0) -> list
         return torch.zeros(len(indices), 3, 1, 1, dtype=torch.uint8), metadata
 
     monkeypatch.setattr(video_utils, "load_video", load_video)
-    monkeypatch.setattr(video_module, "ffmpeg_unavailable", lambda: None)
+    monkeypatch.setattr(video_module, "torchcodec_unavailable", lambda: None)
     return decoded
 
 
@@ -909,6 +942,78 @@ def test_the_layout_places_every_pad(model, processor):
     assert torch.equal(covered, torch.isin(ids, torch.tensor(sorted(pads))))
     merge = model.vision_config.spatial_merge_size ** 2
     assert sum(layout["tokens"]) == sum(p.shape[0] for p in out.new_input_tensors["pixel_values"]) // merge
+
+
+def test_image_prompts_and_text_only_walk(model):
+    """Text-only stays on `prefill_text`; image-only, bare-string adjacent
+    images, and RGBA inputs render as one media row with host-side grids."""
+    text_out = model.process_prompt("just text", ["text"], ["text"], tensors={})
+    assert model._prefill_step({"text_inputs": list(text_out.new_input_tensors["text_inputs"])}).walk == "prefill_text"
+
+    img_only = model.process_prompt(None, ["image"], ["text"], tensors={"image_inputs": [an_image()]})
+    assert len(img_only.metadata[MEDIA_LAYOUT]["grid"]) == 1
+    assert len(img_only.new_input_tensors["pixel_values"]) == 1
+    assert "image_grid_thw" not in img_only.new_input_tensors
+    assert len(img_only.new_input_tensors["text_inputs"]) == 1
+
+    adjacent = model.process_prompt(
+        "Compare these.", ["text", "image", "text", "image"], ["text"],
+        tensors={"image_inputs": [an_image(), an_image()]},
+    )
+    assert len(adjacent.metadata[MEDIA_LAYOUT]["offset"]) == 2
+    assert len(adjacent.new_input_tensors["text_inputs"]) == 1
+
+    rgba = torch.rand(4, 40, 56, generator=torch.Generator().manual_seed(0))
+    rgba_out = model.process_prompt("Describe.", ["image", "text"], ["text"], tensors={"image_inputs": [rgba]})
+    assert rgba_out.new_input_tensors["pixel_values"][0].shape[0] > 0
+
+
+def test_bad_image_and_prompt_inputs_are_refused(model, tmp_path):
+    from mstar.api_server.openai.adapters import flatten_messages
+
+    with pytest.raises(ValueError, match="placement mismatch"):
+        model.process_prompt(
+            "look <|image_pad|>", ["text", "image"], ["text"], tensors={"image_inputs": [an_image()]},
+        )
+    with pytest.raises(ValueError, match="layout declares"):
+        model.process_prompt(
+            "Describe these.", ["image", "image", "text"], ["text"], tensors={"image_inputs": [an_image()]},
+        )
+    with pytest.raises(ValueError, match="no text and no attachments"):
+        model.process_prompt(None, ["text"], ["text"])
+    with pytest.raises(ValueError, match="nothing to prefill"):
+        model.walk_plan("LLM", ["text"], ["text"], {}, {})
+
+    # A misplaced system message reaches the checkpoint's Jinja template and is re-raised as ValueError.
+    bad_chat = [
+        {"role": "user", "content": "My name is Ada."},
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "What is my name?"},
+    ]
+    text, _, in_mods, parts = flatten_messages(bad_chat, tmp_path)
+    with pytest.raises(ValueError, match="System message must be at the beginning"):
+        model.process_prompt(text, in_mods, ["text"], prompt_parts=parts)
+
+
+def test_a_two_turn_chat_renders_as_its_template_renders_its_messages(model, tmp_path):
+    """Each message reaches the template as its own turn, on both the synthetic
+    checkpoint and ``QWEN3_5_CKPT`` when set."""
+    from mstar.api_server.openai.adapters import flatten_messages
+
+    chat = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "My name is Ada."},
+        {"role": "assistant", "content": "Hello Ada."},
+        {"role": "user", "content": "What is my name?"},
+    ]
+    text, _, in_mods, parts = flatten_messages(chat, tmp_path)
+    [ids] = model.process_prompt(text, in_mods, ["text"], prompt_parts=parts).new_input_tensors["text_inputs"]
+    rendered = model.tokenizer.apply_chat_template(
+        chat, tokenize=False, add_generation_prompt=True, enable_thinking=True,
+    )
+    assert ids.tolist() == model.tokenizer(rendered)["input_ids"], (
+        "the chat reached the template as one user message, its turns glued together"
+    )
 
 
 # ---------------------------------------------------------------------------

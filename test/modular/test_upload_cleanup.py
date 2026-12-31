@@ -2,8 +2,10 @@
 thread, not a thread per request asleep for the delay."""
 import threading
 import time
+from types import SimpleNamespace
 
 from mstar.api_server import media_io
+from mstar.api_server.entrypoint import APIServer
 
 
 def _gone(paths, timeout_s=5.0) -> bool:
@@ -36,3 +38,17 @@ def test_a_short_delay_after_a_long_one_is_not_held_behind_it(tmp_path, monkeypa
     monkeypatch.setattr(media_io, "UPLOAD_CLEANUP_DELAY_S", 0.0)
     media_io.schedule_upload_cleanup({"image": [str(soon)]}, tmp_path)
     assert _gone([soon]) and late.exists()
+
+
+def test_shutdown_deletes_the_uploads_still_waiting_for_their_delay(tmp_path, monkeypatch):
+    monkeypatch.setattr(media_io, "UPLOAD_CLEANUP_DELAY_S", 30.0)
+    files = [tmp_path / f"{i}.png" for i in range(3)]
+    for f in files:
+        f.write_bytes(b"x")
+        media_io.schedule_upload_cleanup({"image": [str(f)]}, tmp_path)
+    assert all(f.exists() for f in files), "deleted before the delay"
+    server = SimpleNamespace(
+        preprocess_worker=SimpleNamespace(shutdown=lambda: None), _wake_message_loop=lambda: None
+    )
+    APIServer.cleanup(server)
+    assert not any(f.exists() for f in files)

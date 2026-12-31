@@ -10,6 +10,7 @@ from mstar.model.glm5_next import fused_decode
 from mstar.model.glm5_next.components import moe as moe_module
 from mstar.model.glm5_next.components.moe import Glm5NextSparseMoeBlock
 from mstar.model.glm5_next.config import Glm5NextModelConfig
+from mstar.platforms import current_platform
 from mstar.utils.fp8_block import Fp8BlockQuantConfig, dequantize_fp8_block_weight
 
 pytestmark = pytest.mark.skipif(
@@ -29,6 +30,8 @@ def fp32_matmul():
 
 def _block(*, hidden=4096, inter=256, experts=32, top_k=8, limit=10.0, seed=0):
     """One TP rank's fp8 MoE block (real per-rank dims, fewer experts)."""
+    if not current_platform.has_cuda_capability(8, 9):
+        pytest.skip("fused fp8 MoE kernels require CUDA sm89+")
     cfg = Glm5NextModelConfig.reduced()
     cfg.hidden_size, cfg.moe_intermediate_size = hidden, inter
     cfg.n_routed_experts, cfg.num_experts_per_tok = experts, top_k
@@ -36,11 +39,12 @@ def _block(*, hidden=4096, inter=256, experts=32, top_k=8, limit=10.0, seed=0):
     cfg.quantization_config = Fp8BlockQuantConfig(weight_block_size=(128, 128))
     cfg.moe_quant_kernel = "auto"
     torch.manual_seed(seed)
+    prev_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
     try:
         block = Glm5NextSparseMoeBlock(cfg).cuda()
     finally:
-        torch.set_default_dtype(torch.float32)
+        torch.set_default_dtype(prev_dtype)
     with torch.no_grad():
         for name, p in block.named_parameters():
             if p.dtype == torch.uint8:
@@ -178,3 +182,17 @@ def test_large_batch_and_disabled_use_the_runner(monkeypatch):
             topk_w, topk_ids, _ = block.gate(x)
             old = _runner(block, x, topk_w, topk_ids) + block.shared_expert(x)
         torch.testing.assert_close(got, old, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("num_tokens", [8, 3])  # M > E and M <= E config branches
+def test_dispatch_fused_respects_a_small_swiglu_limit(num_tokens):
+    """Non-default swiglu_limit reaches `_dispatch_fused` on both M > E and M <= E."""
+    block = _block(hidden=256, inter=128, experts=4, top_k=2, limit=0.5, seed=0)
+    x = (torch.randn(num_tokens, block.hidden_size, device="cuda") * 2.0).to(torch.bfloat16)
+    with torch.no_grad():
+        topk_w, topk_ids, _ = block.gate(x)
+        ref = block._dispatch_clamped(x, topk_w, topk_ids)
+        got = block._dispatch_fused(x, topk_w, topk_ids)
+    assert got.shape == x.shape and got.dtype == torch.bfloat16
+    cos = F.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0)
+    assert cos > 0.99, f"fused vs clamped reference cosine = {cos:.4f}"

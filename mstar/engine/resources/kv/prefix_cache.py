@@ -95,11 +95,14 @@ class PrefixCache:
 
     def reopen(self, arena: PageArena, index: PrefixIndex | None, host_writes: HostWrites | None) -> None:
         self._arena, self._index, self._host_writes = arena, index, host_writes
+        for states in self.states.values():
+            states.reopen(arena, index, host_writes)
 
     def keep_states(self, name: str, rows: Sequence[torch.Tensor]) -> StatePages:
         """Keep the saved states of the recurrent pool ``name`` in this pool's pages. ``rows`` are one state's
         tensors."""
-        states = self.states[name] = StatePages(self._kv, name, rows)
+        states = self.states[name] = StatePages(self._kv, self._lock, name, rows)
+        states.reopen(self._arena, self._index, self._host_writes)
         return states
 
     def forget(self, rid: str) -> None:
@@ -1119,7 +1122,9 @@ class PrefixCache:
                     continue
                 if stream.lease is not None and stream.stored_len:
                     whole, end = divmod(stream.stored_len, self._config.tokens_per_page)
-                    self._kv_cache.copy_slots(stream.lease.image_page, stream.page_indices[whole], end)
+                    page = stream.page_indices[whole]
+                    self._kv_cache.copy_slots(stream.lease.image_page, page, end)
+                    self._kv_cache.clear_end(page, end)
                 # no walk writes the cached image end, so releasing it also shrinks the allotment
                 self.drop_lease(rid, stream, refund=False)
                 self._pool.recount(rid)
