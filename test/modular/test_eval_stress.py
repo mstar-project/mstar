@@ -118,7 +118,7 @@ def test_a_stream_of_blank_lines_or_no_headers_is_a_hang_not_progress():
         app = web.Application()
         app.router.add_post("/generate", blank)
         app.router.add_post("/silent/generate", silent)
-        runner = web.AppRunner(app)
+        runner = web.AppRunner(app, shutdown_timeout=0.1)  # not the silent handler's 30 s
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()

@@ -1003,7 +1003,7 @@ def test_blocks_compiled_one_by_one_share_a_graph_and_leave_no_hold():
     _begin(h)
     blocks = [_Block(i, h) for i in range(LAYERS)]
     for block in blocks:
-        block.forward = torch.compile(block.forward, dynamic=True)
+        block.forward = torch.compile(block.forward, backend="eager", dynamic=True)
     x = torch.randn(TOKENS, HEADS, DIM)
     blocks[0](x)
     with torch.compiler.set_stance("fail_on_recompile"):
@@ -1089,7 +1089,7 @@ def _resume_frames(fn, *args) -> list[str]:
     """Counted from Dynamo's resume frames, since a frame with no graph doesn't show in ``graph_break_count``."""
     torch._dynamo.reset()
     counters.clear()
-    torch.compile(fn)(*args)
+    torch.compile(fn, backend="eager")(*args)
     return sorted(counters["resumes"])
 
 

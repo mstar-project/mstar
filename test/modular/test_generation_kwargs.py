@@ -28,7 +28,7 @@ def test_null_is_unset():
     {"temperature": 0}, {"temperature": 1e6}, {"top_p": 1}, {"top_p": 1e-6},
     {"min_p": 0}, {"min_p": 1}, {"repetition_penalty": 0.5}, {"top_k": 0},
     {"max_output_tokens": 1}, {"seed": -(2**63)}, {"ignore_eos": False}, {"do_sample": False},
-    {"max_output_tokens": 1}, {"seed": -(2**63)}, {"ignore_eos": False}, {"return_token_ids": True},
+    {"return_token_ids": True}, {"min_tokens": 0}, {"repetition_window": 0}, {"top_p_min_keep": 1},
     {"talker_temperature": 0.9}, {"code_predictor_top_k": 50},
     {"class_temperature": 0}, {"cfg_weight": "anything: not a knob"},
 ])
@@ -47,13 +47,25 @@ def test_in_contract_values_pass(kwargs):
     ({"min_p": 2}, "min_p"),
     ({"repetition_penalty": 0}, "repetition_penalty"),
     ({"top_k": -1}, "top_k"),
+    ({"top_k": 2**63}, "top_k"),
+    ({"top_k": 2**64}, "top_k"),
+    ({"top_k": float(2**64)}, "top_k"),
+    ({"top_k": str(2**64)}, "top_k"),
     ({"top_k": 5.5}, "top_k"),
     ({"top_k": "5.5"}, "top_k"),
     ({"top_k": "5e0"}, "top_k"),
     ({"top_k": "five"}, "top_k"),
     ({"top_k": True}, "top_k"),
+    ({"min_tokens": -1}, "min_tokens"),
+    ({"min_tokens": 2**64}, "min_tokens"),
+    ({"repetition_window": -1}, "repetition_window"),
+    ({"repetition_window": 2**64}, "repetition_window"),
+    ({"top_p_min_keep": 0}, "top_p_min_keep"),
+    ({"top_p_min_keep": 2**64}, "top_p_min_keep"),
     ({"max_output_tokens": "0"}, "max_output_tokens"),
     ({"max_output_tokens": 0}, "max_output_tokens"),
+    ({"max_output_tokens": 2**64}, "max_output_tokens"),
+    ({"max_tokens": 2**64}, "max_output_tokens"),
     ({"seed": 2**64}, "seed"),
     ({"seed": 1e20}, "seed"),
     ({"ignore_eos": "false"}, "ignore_eos"),
@@ -69,11 +81,40 @@ def test_in_contract_values_pass(kwargs):
     ({"return_token_ids": 1}, "return_token_ids"),
     ({"enable_thinking": "false"}, "enable_thinking"),  # a chat template thinks on "false"
     ({"talker_top_p": 0}, "talker_top_p"),
+    ({"talker_top_k": 2**64}, "talker_top_k"),
     ({"thinker_temperature": -0.1}, "thinker_temperature"),
 ])
 def test_out_of_contract_values_raise(kwargs, name):
     with pytest.raises(ValueError, match=name):
         normalize_generation_kwargs(kwargs)
+
+
+def test_every_int_knob_rejects_past_int64_and_encodes_at_int64_max():
+    """Int knobs past signed int64 are refused as 400 before msgpack wire encoding raises OverflowError."""
+    from mstar.communication import wire
+    from mstar.engine.resources.sampler.config import SamplingReqConfig
+    from mstar.utils.generation_kwargs import _INT_RULES
+    from mstar.utils.ipc_format import ConductorMessage, ConductorMessageType, NewRequestConductor
+
+    at_max = {name: 2**63 - 1 for name in _INT_RULES}
+    normalized = normalize_generation_kwargs(at_max)
+    assert normalized == at_max
+    encoded = wire.encode(
+        ConductorMessage(
+            ConductorMessageType.NEW_REQUEST,
+            NewRequestConductor("r#1", {}, ["text"], ["text"], {}, normalized),
+        )
+    )
+    assert isinstance(encoded, bytes)
+
+    for name in _INT_RULES:
+        for bad in (2**63, float(2**63), str(2**63), 2**64, float(2**64), str(2**64)):
+            with pytest.raises(ValueError, match=f"{name} must fit in a signed 64-bit integer"):
+                normalize_generation_kwargs({name: bad})
+
+    for field in ("top_k", "min_tokens", "repetition_window", "top_p_min_keep"):
+        with pytest.raises(ValueError, match=f"{field} must fit in a signed 64-bit integer"):
+            SamplingReqConfig(**{field: 2**64}).validate()
 
 
 @pytest.mark.parametrize("kwargs, expected", [
@@ -292,8 +333,11 @@ def test_rust_bridge_carries_a_refusal_as_a_400_chunk():
         submit_request=lambda **kw: normalize_generation_kwargs(kw["model_kwargs"]),
     )
     bridge._submit({"rid": "r1", "model_kwargs": {"seed": 2**64}})
-    [frame] = sent
-    assert (frame["t"], frame["modality"], frame["metadata"]) == ("chunk", "error", {"status": 400, "refused": True})
+    bridge._submit({"rid": "r2", "model_kwargs": {"top_k": float(2**64)}})
+    assert [(f["t"], f["modality"], f["metadata"]) for f in sent] == [
+        ("chunk", "error", {"status": 400, "refused": True}),
+        ("chunk", "error", {"status": 400, "refused": True}),
+    ]
 
 
 def test_rust_bridge_passes_extras_to_the_coercing_check():

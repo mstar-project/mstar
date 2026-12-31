@@ -64,9 +64,12 @@ const REAL_RULES: &[Rule<f64>] = &[
     ("guidance_scale", "of any sign", |_| true),
     ("speed", "> 0", |v| v > 0.0),
 ];
-/// `INT_KNOB_RULES`, and `max_output_tokens` and the output geometry (`_INT_RULES`).
+/// `INT_KNOB_RULES`, `EXTRA_INT_KNOB_RULES`, and `max_output_tokens` and the output geometry (`_INT_RULES`).
 const INT_RULES: &[Rule<i128>] = &[
     ("top_k", ">= 0 (0 is off)", |v| v >= 0),
+    ("min_tokens", ">= 0", |v| v >= 0),
+    ("repetition_window", ">= 0 (0 is off)", |v| v >= 0),
+    ("top_p_min_keep", ">= 1", |v| v >= 1),
     ("max_output_tokens", ">= 1", |v| v >= 1),
     ("num_inference_steps", ">= 1", |v| v >= 1),
     ("num_step", ">= 1", |v| v >= 1),
@@ -248,8 +251,14 @@ pub fn normalize(mk: Kwargs) -> Result<Kwargs, String> {
             }
         } else if let Some((_, rule, ok)) = knob(key, INT_RULES) {
             *value = coerce_int(value.clone());
-            if !integer(value).is_some_and(ok) {
+            let Some(n) = integer(value) else {
                 return Err(format!("{key} must be an integer {rule}; got {}", value.repr()));
+            };
+            if !ok(n) {
+                return Err(format!("{key} must be an integer {rule}; got {}", value.repr()));
+            }
+            if i64::try_from(n).is_err() {
+                return Err(format!("{key} must fit in a signed 64-bit integer; got {n}"));
             }
         } else if names_one(key, BOOL_KNOBS) && !matches!(value, Kwarg::Json(Value::Bool(_)))
         {
@@ -299,6 +308,53 @@ mod tests {
         assert_eq!(err(json!({"ignore_eos": "yes"})), "ignore_eos must be true or false; got 'yes'");
         assert_eq!(err(json!({"seed": true})), "seed must be an integer, got True.");
         assert_eq!(err(json!({"temperature": "inf"})), "temperature must be a finite number >= 0 (0 is greedy); got inf");
+        assert_eq!(err(json!({"min_tokens": -1})), "min_tokens must be an integer >= 0; got -1");
+        assert_eq!(
+            err(json!({"repetition_window": -1})),
+            "repetition_window must be an integer >= 0 (0 is off); got -1"
+        );
+        assert_eq!(err(json!({"top_p_min_keep": 0})), "top_p_min_keep must be an integer >= 1; got 0");
+    }
+
+    #[test]
+    fn int_knobs_refuse_values_past_signed_int64() {
+        let err = |v: Value| normalize(kw(v)).unwrap_err();
+        let int64_max = i64::MAX;
+        let two_63 = (i64::MAX as u64) + 1;
+        let two_63_f64: f64 = 9_223_372_036_854_775_808.0;
+        let two_64: f64 = 18_446_744_073_709_551_616.0;
+        for &(name, _, _) in INT_RULES {
+            let ok = into_map(normalize(kw(json!({name: int64_max}))).unwrap());
+            assert_eq!(ok.get(name), Some(&json!(int64_max)), "{name}");
+            for bad in [json!(two_63), json!(two_63_f64), json!("9223372036854775808")] {
+                assert_eq!(
+                    err(json!({name: bad})),
+                    format!("{name} must fit in a signed 64-bit integer; got 9223372036854775808"),
+                    "{name}"
+                );
+            }
+            for bad in [json!(two_64), json!("18446744073709551616")] {
+                assert_eq!(
+                    err(json!({name: bad})),
+                    format!("{name} must fit in a signed 64-bit integer; got 18446744073709551616"),
+                    "{name}"
+                );
+            }
+        }
+        // Raw JSON 2**64 parses as f64 in serde_json, then coerces and is refused.
+        let raw_2_64: Value = serde_json::from_str(r#"{"top_k": 18446744073709551616}"#).unwrap();
+        assert_eq!(
+            err(raw_2_64),
+            "top_k must fit in a signed 64-bit integer; got 18446744073709551616"
+        );
+        assert_eq!(
+            err(json!({"talker_top_k": two_64})),
+            "talker_top_k must fit in a signed 64-bit integer; got 18446744073709551616"
+        );
+        assert_eq!(
+            err(json!({"max_tokens": two_64})),
+            "max_output_tokens must fit in a signed 64-bit integer; got 18446744073709551616"
+        );
     }
 
     #[test]

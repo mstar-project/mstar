@@ -90,7 +90,7 @@ _EXPERTS = re.compile(r"layers\.(\d+)\.mlp\.experts\.(w13|w2)_weight(.*)")
 
 
 # What `hf_quant_config.json` must say of each quantized expert tensor for the experts to compute as the kernels
-# do (`mstar.model.inkling2.ops.nvfp4_mxfp8`): the weight encoding, and the quantization each expert GEMM applies to
+# do (`mstar.utils.block_scaled_moe.nvfp4_mxfp8`): the weight encoding, and the quantization each expert GEMM applies to
 # its input activations (on Blackwell; Hopper runs Humming on bf16 activations).
 EXPERT_RECIPES = {
     "nvfp4": {

@@ -12,6 +12,9 @@ import re
 
 from mstar.engine.resources.sampler.config import (
     BOOL_KNOBS,
+    EXTRA_INT_KNOB_RULES,
+    INT64_MAX,
+    INT64_MIN,
     INT_KNOB_RULES,
     REAL_KNOB_RULES,
     check_bool_knob,
@@ -30,7 +33,7 @@ def check_seed(seed) -> None:
         return
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"seed must be an integer, got {seed!r}.")
-    if not -(2**63) <= seed < 2**63:
+    if not INT64_MIN <= seed <= INT64_MAX:
         raise ValueError(f"seed must fit in a signed 64-bit integer, got {seed}.")
 
 
@@ -48,6 +51,7 @@ _REAL_RULES = {
 }
 _INT_RULES = {
     **INT_KNOB_RULES,
+    **EXTRA_INT_KNOB_RULES,
     "max_output_tokens": (">= 1", lambda v: v >= 1),
     "num_inference_steps": (">= 1", lambda v: v >= 1),
     "num_step": (">= 1", lambda v: v >= 1),
