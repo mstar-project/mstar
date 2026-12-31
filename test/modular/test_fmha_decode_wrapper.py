@@ -16,6 +16,7 @@ from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import FmhaDecodeWrapper, fmha_decode_applies
 from mstar.engine.resources.base import CGSlotKey, EngineResourceInfo
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
+from mstar.engine.resources.kv.format import KVQuant
 from mstar.engine.resources.kv.plan import PagedIndptrs
 from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
 
@@ -161,7 +162,7 @@ class _Recorder:
 
 
 def _manager(monkeypatch, decode_fmha, has_kernel=True, applies=True, dtype=torch.bfloat16, window=None,
-             sm_scale=None, pages=None, **pool):
+             sm_scale=None, pages=None, quant=None, **pool):
     built = {}
 
     def decode(**kwargs):
@@ -173,11 +174,13 @@ def _manager(monkeypatch, decode_fmha, has_kernel=True, applies=True, dtype=torc
         fi_mod, "FmhaDecodeWrapper", lambda **kw: _Recorder(has_kernel=has_kernel, **kw),
     )
     monkeypatch.setattr(fi_mod, "fmha_decode_applies", lambda device: applies)
+    config = PagedKVConfig(
+        num_layers=1, num_kv_heads=4, head_dim=256, max_seq_len=1024, num_qo_heads=16, dtype=pages, **pool,
+    )
+    # an fp8 pool leaves `dtype` as the dtype it reads and writes
+    config.quant = quant and KVQuant.from_yaml(quant, 1, 4)
     manager = FlashInferManager(
-        kv_cache="kv", device=torch.device("cpu"), dtype=dtype,
-        kv_config=PagedKVConfig(
-            num_layers=1, num_kv_heads=4, head_dim=256, max_seq_len=1024, num_qo_heads=16, dtype=pages, **pool,
-        ),
+        kv_cache="kv", device=torch.device("cpu"), dtype=dtype, kv_config=config,
         decode_fmha=decode_fmha,
         sliding_window=window,
         sm_scale=sm_scale,
@@ -276,7 +279,7 @@ def test_a_kernel_that_is_missing_is_asked_for_once(monkeypatch):
 @pytest.mark.parametrize(
     "kwargs", [
         dict(dtype=torch.float16), dict(window=8), dict(page_size=192), dict(layout=KVLayout.INTERLEAVED),
-        dict(pages=torch.float16),
+        dict(pages=torch.float16), dict(quant={"format": "fp8_e4m3fn"}),
     ],
 )
 def test_what_the_fmha_kernel_cannot_read_keeps_the_paged_one(monkeypatch, kwargs):
