@@ -506,11 +506,8 @@ class RecurrentStatePool(Resource):
             if slot is not None:
                 return slot
             kept = self._reserved.get(rid, 0)
-            if (
-                label not in self.config.labels or not self._free
-                or self.num_free_slots - self._kept + bool(kept) <= 0
-            ):
-                # an undeclared label, or every free slot is lent or kept for an admitted request
+            if label not in self.config.labels or not self._free or (not kept and self.num_free_slots <= self._kept):
+                # an undeclared label, or every free slot is lent or kept for another admitted request
                 return None
             if kept:
                 self._kept -= 1

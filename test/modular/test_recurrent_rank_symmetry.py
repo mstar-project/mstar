@@ -74,3 +74,25 @@ def test_a_request_past_the_slots_waits_on_rank_0_and_every_rank_keeps_the_same_
     assert waits[:slots] == [None] * slots and waits[slots].queued, "rank 0 admitted a request with no slot for it"
     assert follows.admit_request(f"r{slots}", "llm", "decode") is None, "a follower held back a row rank 0 may run"
     assert follower._reserved == leader._reserved and follower._kept == leader._kept == slots
+
+
+def test_a_follower_gives_an_admitted_request_its_slot_while_it_is_behind_on_teardowns():
+    """Rank 0 removes two requests and admits two more in their slots. The follower has removed only one of them when
+    the first new request takes its slot, and it refused the request, since it kept more slots than it had free."""
+    leader, follower = build_pool(_Joint([4, 4])), build_pool(_Joint([4, 4]))
+    leader.journal = lambda kind, rid, count: follower.replay(kind, rid, count, [])
+    decides = StepRunner({"state": leader}, {"llm": ["state"]})
+    old = [f"r{i}" for i in range(leader.num_free_slots)]
+    for rid in old:
+        assert decides.admit_request(rid, "llm", "decode") is None
+        assert leader._alloc(rid, "main") and follower._alloc(rid, "main")
+
+    for rid in old[:2]:
+        leader.remove_request(rid)
+    assert decides.admit_request("n0", "llm", "decode") is None and decides.admit_request("n1", "llm", "decode") is None
+    follower.remove_request(old[0])
+
+    assert follower._alloc("late", "main") is None, "a request took the slot kept for another"
+    assert follower._alloc("n0", "main") is not None, "the follower refused a request rank 0 runs"
+    follower.remove_request(old[1])
+    assert follower._alloc("n1", "main") is not None
