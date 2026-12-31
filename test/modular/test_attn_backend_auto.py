@@ -39,10 +39,12 @@ from mstar.engine.resources.attn.base import (
     AttentionManager,
     aiter_paged_refusal,
     flashinfer_kwargs,
+    flashinfer_platform_backend,
     resolve_attn_backend,
 )
 from mstar.engine.resources.attn.cross import CrossAttentionManager, FlashInferCrossManager
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
+from mstar.engine.resources.attn.kernels import DecodeKernelChoice
 from mstar.engine.resources.attn.ragged import aiter as rocm_ragged
 from mstar.engine.resources.attn.ragged.aiter import (
     AiterRaggedCrossManager,
@@ -464,22 +466,25 @@ def test_rocm_flashinfer_manager_is_pinned_to_fa2(rocm):
 
 @pytest.mark.parametrize(("heads", "tensor_cores"), [((4, 2), False), ((12, 2), True)])
 def test_aiters_non_causal_fallback_takes_flashinfers_rocm_arguments(rocm, monkeypatch, heads, tensor_cores):
-    """A non-causal step of several queries a row runs on AMD's FlashInfer build with what
-    `flashinfer_kwargs` gives every FlashInfer manager on ROCm, so the rule has one home."""
+    """A non-causal step of several queries a row runs on AMD's FlashInfer build with the backend
+    (`flashinfer_platform_backend`) and decode kernel (`select_decode_kernel`, in the manager) every
+    FlashInfer manager gets on ROCm, so each rule has one home."""
     rocm()
     asked = []
 
-    def recorded(kv_config, backend, *args):
+    def recorded(backend):
         asked.append(backend)
-        return flashinfer_kwargs(kv_config, backend, *args)
+        return flashinfer_platform_backend(backend)
 
-    monkeypatch.setattr(rocm_attn, "flashinfer_kwargs", recorded)
+    monkeypatch.setattr(rocm_attn, "flashinfer_platform_backend", recorded)
     manager = AttentionManager.build(attention_spec(), kv_info(paged(128, *heads)))
     assert type(manager) is AiterPagedAttentionManager
     fallback = manager._noncausal_fallback()
     assert type(fallback) is FlashInferManager and asked == ["auto"]
     assert fallback._wrapper_kv_kwargs["backend"] == "fa2"
     assert fallback._decode_tensor_cores is tensor_cores
+    paged_kernel = "paged_tc" if tensor_cores else "paged_cuda"
+    assert fallback._decode_choice == DecodeKernelChoice(paged_kernel, paged_kernel)
 
 
 def test_rocm_flashinfer_splits_a_combined_walk_with_its_decode_kernel_choice(rocm, monkeypatch):
@@ -701,7 +706,7 @@ def test_rocm_paged_auto_leaves_aiter_only_over_several_sp_ranks(rocm, sp, manag
 def test_rocm_auto_names_amds_flashinfer_where_it_needs_it(rocm, case):
     """Each case AITER's manager can't serve makes AUTO FlashInfer on ROCm, which only AMD's
     build runs. Without it, startup names the case and amd-flashinfer, not the advice to name
-    'aiter' or 'auto' that a config naming 'flashinfer' gets (`flashinfer_kwargs`)."""
+    'aiter' or 'auto' that a config naming 'flashinfer' gets (`flashinfer_platform_backend`)."""
     rocm(flashinfer=False)
     plain = paged(128)
     spec, info = attention_spec(), kv_info(plain)

@@ -106,3 +106,10 @@ gets faster on a GPU without a change to model code.
 - `fp8_linear`: the block-fp8 dense linear's kernel by token count (`mstar.utils.dense_fp8`:
   `w8a16`, `flashinfer` or `cublas`; `--shape N=...,K=...,glu=0|1`, N per half with glu). Tables
   only for now: its sweep is not ported.
+- `flashinfer_decode`: a paged attention's one-token decode kernel by one rank's head geometry
+  (`mstar/engine/resources/attn/kernels.py`: `fmha`, `paged_tc` or `paged_cuda`), one `"*"` row.
+  No table ships and it has no sweep: `select_decode_kernel` picks from the GPU and the geometry.
+  An entry under `MSTAR_KERNEL_TABLES` overrides that pick for a geometry on a GPU, measured end
+  to end, its provenance naming how. On NVIDIA a deployment's `decode_tensor_cores` wins over an
+  entry. ROCm ignores `decode_tensor_cores`, so an entry applies there. `decode_fmha: false` keeps
+  captured rows off `fmha` and leaves an entry's paged kernel in place.

@@ -12,9 +12,11 @@ import torch
 from test_kv_host_index import _HostPool
 from test_kv_prefix_layout_lease import ASK, IMAGE, OTHER_ASK, RID, TEXT, _Node, _walks
 
+from mstar import platforms
 from mstar.engine.accelerator_graph_runner import DummyRowPool
 from mstar.engine.resources import StepAllowance
 from mstar.engine.resources.attn import flashinfer as fi_mod
+from mstar.engine.resources.attn import kernels as kernels_mod
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import FlashInferMixedWrapper, FmhaDecodeWrapper, fmha_decode_applies
@@ -25,6 +27,7 @@ from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.step import ALL_SET, BucketKey, Segment, SlotLease, StepContext
 from mstar.model.submodule_base import ARNodeInputs
+from mstar.platforms import CudaPlatform
 
 PAGE = 16
 NAN = float("nan")
@@ -486,7 +489,9 @@ def test_a_window_pool_zeroes_the_layers_that_keep_every_token():
 
 def _attention(monkeypatch, kv: KVManager, has_kernel, applies=True, **kwargs) -> FlashInferManager:
     """An attention over ``kv``, bound as the engine binds it, whose captures find an fmha kernel or don't."""
-    monkeypatch.setattr(fi_mod, "fmha_decode_applies", lambda device: applies)
+    # an NVIDIA process: on ROCm no attention decodes on fmha, whatever the guard says
+    monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
+    monkeypatch.setattr(kernels_mod, "fmha_decode_applies", lambda device: applies)
     monkeypatch.setattr(fi_mod, "FlashInferDecodeWrapper", lambda **kw: "paged")
     monkeypatch.setattr(fi_mod, "FmhaDecodeWrapper", lambda **kw: SimpleNamespace(has_kernel=lambda *args: has_kernel))
     manager = FlashInferManager(

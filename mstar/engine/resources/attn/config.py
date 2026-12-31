@@ -84,13 +84,15 @@ class AttentionConfig:
     # launch and ignores them.
     splits: tuple[CombinedSplit, ...] = ()
     # FlashInfer only: whether the one-token decode rows `decode_fmha` doesn't
-    # take run on the tensor-core kernel or the CUDA-core one. None picks by the
-    # query heads per KV head (`flashinfer_kwargs`).
+    # take run on the tensor-core kernel or the CUDA-core one. None leaves it to
+    # the ``flashinfer_decode`` kernel op (`attn/kernels.py`), which picks by the
+    # query heads per KV head.
     decode_tensor_cores: bool | None = None
     # FlashInfer only: run captured one-token decode rows on trtllm-gen's fmha
     # kernel where one exists for this GPU and geometry (`FmhaDecodeWrapper`),
     # which also drops the paged kernel's per-step plan. Eager steps and prompt
-    # rows stay on the paged kernels.
+    # rows stay on the paged kernels. False keeps the paged kernel wherever the
+    # ``flashinfer_decode`` kernel op (`attn/kernels.py`) would pick fmha.
     decode_fmha: bool = True
     # Each query attends to the last ``sliding_window`` positions, its own included, and the
     # pool keeps about that window of K/V per request for this attention's layers and frees
@@ -411,8 +413,8 @@ class CrossAttentionConfig:
     backend: AttnBackend = AttnBackend.AUTO
     flashinfer_backend: str = "auto"
     # FlashInfer only: a step whose rows each query one token runs the decode
-    # kernel; this picks its tensor-core or CUDA-core variant (see
-    # ``AttentionConfig``)
+    # kernel; this picks its tensor-core or CUDA-core variant, and None leaves
+    # it to the ``flashinfer_decode`` kernel op (see ``AttentionConfig``)
     decode_tensor_cores: bool | None = None
     # dtype the kernel is planned in; None takes the context cache's, then the nodes'
     dtype: torch.dtype | None = None

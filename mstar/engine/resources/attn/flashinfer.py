@@ -24,6 +24,7 @@ from mstar.engine.resources.attn.config import (
     VerifyBackend,
     refuse_context_only,
 )
+from mstar.engine.resources.attn.kernels import DecodeKernelChoice, fmha_decode_applies, select_decode_kernel
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -31,7 +32,6 @@ from mstar.engine.resources.attn.wrappers import (
     FlashInferPrefillWrapper,
     FmhaDecodeWrapper,
     check_flashinfer_head_dim,
-    fmha_decode_applies,
 )
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.context_parallel import KeyRows, OwnTokensKernel, RingAttentionWrapper, SPPlacement
@@ -68,7 +68,9 @@ class FlashInferManager(PlacedAttention):
         backend: str="auto",
         splits: tuple[CombinedSplit, ...] = (),
         max_rows_in_combined: Mapping[str, int | None] | None = None,
-        decode_tensor_cores: bool = True,
+        # None leaves the paged kernel to `select_decode_kernel`: the engine's build passes it for a deployment
+        # that names none, and on ROCm for every one
+        decode_tensor_cores: bool | None = True,
         sliding_window: int | None = None,
         decode_fmha: bool = False,
         layers: tuple[int, ...] | None = None,
@@ -87,8 +89,6 @@ class FlashInferManager(PlacedAttention):
             self.supports_split_steps = False
         self._splits = {split.combined_walk: split for split in splits}
         self._max_rows_in_combined = max_rows_in_combined or {}
-        # False where decode without tensor cores is faster (`flashinfer_kwargs`)
-        self._decode_tensor_cores = decode_tensor_cores
         # FlashInfer counts preceding positions; M* counts the current token too.
         self._window_left = -1 if sliding_window is None else sliding_window - 1
         # The index of the group of the pool's layers this reads (`PagedKVConfig.groups`): the
@@ -135,18 +135,29 @@ class FlashInferManager(PlacedAttention):
         self._block_queries = block_queries
         page_dtype = kv_config.dtype or node_dtype or dtype
         kv_config.select_draft_layout(device, page_dtype)
-        # trtllm-gen's kernel takes bf16 pages of a power of two that keep keys and values apart
-        self._decode_fmha = (
-            decode_fmha and dtype == page_dtype == torch.bfloat16 and kv_config.quant is None and sliding_window is None
-            and self._group.page_size.bit_count() == 1 and kv_config.layout is KVLayout.NHD
-            and fmha_decode_applies(device)
-        )
+        if decode_tensor_cores is not None and current_platform.is_rocm():
+            # a flag given here names the kernel on ROCm too, where `select_decode_kernel` ignores a deployment's
+            choice = DecodeKernelChoice.from_tensor_cores(decode_tensor_cores)
+        else:
+            # after the draft layout, which decides whether trtllm-gen's kernel can read the pages
+            choice = select_decode_kernel(
+                device, dtype, kv_config, page_dtype=page_dtype, page_size=self._group.page_size,
+                sliding_window=sliding_window, decode_fmha=decode_fmha, decode_tensor_cores=decode_tensor_cores,
+            )
+        self._set_decode_choice(choice)
         # whether captured verify blocks run on vLLM's draft launch (`TritonBlockWrapper`)
         self._block_launch = self._launches_blocks(verify_backend, page_dtype)
         self._block_stager: PinnedStager | None = None
         # whether causal verify steps or ones hiding keys run on FA3's paged kernel, and its eager wrappers
         self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
         self._verify_wrappers: dict[tuple[str, int], "FA3PagedWrapper"] = {}
+
+    def _set_decode_choice(self, choice: DecodeKernelChoice) -> None:
+        """The kernels one-token rows decode on: captured ones on trtllm-gen's fmha kernel or not,
+        and the others on FlashInfer's tensor-core paged kernel or its CUDA-core one."""
+        self._decode_choice = choice
+        self._decode_fmha = choice.use_fmha
+        self._decode_tensor_cores = choice.use_tensor_cores
 
     @property
     def _block_without_hidden_keys(self) -> bool:
@@ -259,10 +270,8 @@ class FlashInferManager(PlacedAttention):
             )
 
     def _bind_placement(self, geometry: dict[str, int]) -> None:
-        if geometry["num_qo_heads"] != self._kv_config.num_qo_heads and not self._decode_tensor_cores:
-            # a rank attending every partner's query heads over its one KV head (TP placement) forms
-            # a GQA group FlashInfer's CUDA-core decode can have no kernel for
-            self._decode_tensor_cores = True
+        placed = self._decode_choice.for_placement(geometry["num_qo_heads"], self._kv_config.num_qo_heads)
+        if placed.use_tensor_cores and not self._decode_tensor_cores:
             logger.info(
                 "attention over context-parallel KV pool %r decodes on tensor cores: a TP-placed rank's "
                 "query heads over its one KV head can form a group FlashInfer's CUDA-core decode has no "
@@ -273,6 +282,7 @@ class FlashInferManager(PlacedAttention):
                 "attention over context-parallel KV pool %r decodes on FlashInfer's paged kernel, not on "
                 "trtllm-gen's: the merge needs each partial's lse", self._kv_cache_name,
             )
+        self._set_decode_choice(placed)
         capability = current_platform.cuda_capability(self._device)
         if capability is not None and capability >= (10, 0) and self._wrapper_kv_kwargs["backend"] == "auto":
             # from SM100 auto can send short rows to cuDNN, whose lse the merge isn't known to
@@ -551,7 +561,7 @@ class FlashInferManager(PlacedAttention):
         if not wrapper.has_kernel(config.head_dim, config.num_qo_heads):
             # Without a network FlashInfer retries each download for about a minute, so the next captures don't ask
             # again.
-            self._decode_fmha = False
+            self._set_decode_choice(self._decode_choice.without_fmha())
             return None
         # It masks the scores past a row's end and still multiplies the values there by zero, and 0 * NaN is NaN
         # (upstream flashinfer-ai/flashinfer#6246; no fix in trtllm-gen cubins yet, revisit if cubins stop failing
