@@ -13,9 +13,8 @@ node_groups:
     ranks: [0]
 resources:
   kv_cache:
-    max_num_pages: 1184
+    max_num_pages: 1236
   draft_kv:
     max_num_pages: 2368
   sconv:
     max_slots: 65
-    prefix_slots: 128

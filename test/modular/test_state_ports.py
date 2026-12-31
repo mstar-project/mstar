@@ -295,7 +295,7 @@ def test_qwen3_5_specs_equal_the_hand_written_ones(size):
 
 
 # The `resources:` blocks of configs/qwen3_5_9b.yaml, with its commented-out state_dtype on.
-QWEN3_5_OVERRIDES = {"resources": {GDN_STATE: {"max_slots": 129, "prefix_slots": 128, "state_dtype": "bfloat16"}}}
+QWEN3_5_OVERRIDES = {"resources": {GDN_STATE: {"max_slots": 129, "state_dtype": "bfloat16"}}}
 
 
 @pytest.mark.parametrize("size", QWEN3_5)

@@ -12,8 +12,10 @@ import torch
 
 from mstar.engine.resources.attn.rel_bias_reference import bias_columns
 from mstar.engine.resources.base import CachedPrefix
+from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.keys import chain
+from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
 from mstar.engine.resources.recurrent.short_conv import address as conv_slots
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
@@ -315,17 +317,26 @@ def test_a_prompt_restored_from_its_snapshot_runs_as_its_cold_run(ring, length):
         assert torch.equal(cache[hit, :, q % ring], cache[cold, :, q % ring])
 
 
-class _Chains:
-    """The KV cache's page chains, by which the pool keys its snapshots: each request's whole pages of ids."""
+class _Chains(KVManager):
+    """A KV cache that holds every whole page of each prompt given to `add`, and saves the pool's states beside them."""
 
-    def __init__(self, page: int):
-        self.config = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * page, page_size=page)
-        self.hit_unit = page
+    def __init__(self, page: int, device: str):
+        super().__init__(
+            cfg=PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=64, max_seq_len=4 * page, page_size=page,
+                              max_num_pages=256),
+            name="kv", joint_comm_group=None, transfer_engine_info=None, device=torch.device(device),
+            dtype=torch.float32,
+        )
+        self.enable_prefix_cache(b"root")
         self.keys: dict[str, list[bytes]] = {}
 
     def add(self, rid: str, ids: list[int]) -> None:
-        page = self.config.tokens_per_page
+        page, parent = self.config.tokens_per_page, None
         self.keys[rid] = chain([ids[at:at + page] for at in range(0, len(ids) // page * page, page)])
+        for key in self.keys[rid]:
+            if self._index.page_for(key) is None:
+                self._index.insert(key, *self._arena.acquire(1), parent)
+            parent = self._index.page_for(key)
 
     def keyed_label(self, rid, node_name, graph_walk):
         return "main" if rid in self.keys else None
@@ -340,9 +351,6 @@ class _Chains:
     def keyed_walks(self, label):
         return frozenset({"prefill"})
 
-    def bind_snapshots(self, pool):
-        del pool
-
 
 class _Served:
     """Inkling 2's SCONV as the engine serves it: the Value's pool built from its spec, keyed by ``page``-token
@@ -352,7 +360,6 @@ class _Served:
 
     def __init__(
         self, monkeypatch, device: str, ring: int, span: int, page: int, writes_snapshots: bool = True,
-        prefix_slots: int = 2,
     ):
         holder = Array("kv", nodes={"LLM"}, layers=frozenset({0}), entry=KVEntry(heads=1, head_dim=8), max_len=64,
                        reads={"attn": Read(mask=Causal(), op=Attend(q_heads=1))})
@@ -361,10 +368,9 @@ class _Served:
                       updates={"short": ShortConv(kernel=KERNEL, writes_snapshots=writes_snapshots)},
                       verify_span=span)
         spec = next(s for s in build_specs([holder, array]) if s.resource_key == "sconv")
-        self.pool = RecurrentStatePool(
-            torch.device(device), replace(spec.config, max_slots=SLOTS, prefix_slots=prefix_slots), name="sconv",
-        )
-        self.chains = _Chains(page)
+        self.pool = RecurrentStatePool(torch.device(device), replace(spec.config, max_slots=SLOTS), name="sconv")
+        monkeypatch.setattr(manager_mod, "KVTransferManager", lambda *args, **kwargs: None)
+        self.chains = _Chains(page, device)
         self.pool.bind_kv(self.chains)
         self.handle = build_handle(array, {"sconv": self.pool}, _resolve([holder, array], StateSetup()))
         self.kv = SimpleNamespace(pos=None, last=None)
@@ -487,7 +493,7 @@ def test_a_hit_served_through_the_step_inputs_runs_as_its_cold_run(monkeypatch):
     x, extras = _bf16(g, n, 2 * KV + HID, device=device), _extras(g, n, True, device)
     pos = torch.cat([torch.arange(9), torch.arange(length)]).to(device)
     cold = served.step({"o": 9, "a": length}, "prefill", pos, x, extras)
-    assert served.pool._snap_by_key.get(served.chains.chain_key("a", "main", 1)) is not None
+    assert served.pool._states.find(served.chains.chain_key("a", "main", 1)) is not None
 
     assert served.prompt("b", ids, hit=length - 1) == page
     rest = slice(9 + page, n)
@@ -523,7 +529,7 @@ def test_hits_on_the_snapshots_captured_prompt_steps_keep_run_as_their_cold_runs
     step after it. A replay that kept the capture's targets, or an earlier replay's, would file a ring nothing wrote, or
     write over one a later hit restores."""
     device, ring, span, page = "cuda", 16, 8, 16
-    served = _Served(monkeypatch, device, ring, span, page, prefix_slots=4)
+    served = _Served(monkeypatch, device, ring, span, page)
     served.capture(2, 64)
     g = torch.Generator().manual_seed(5)
 

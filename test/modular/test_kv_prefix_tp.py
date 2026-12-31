@@ -506,6 +506,28 @@ def test_a_served_walks_lease_stays_when_the_next_walk_wont_run():
     )
 
 
+def test_a_prompt_that_disagrees_with_its_layout_loses_its_keys_on_every_rank_at_once():
+    """Rank 0 can find that as it measures the prompt, with a lease no other rank has. It gives that one back, and the
+    step drops the layout on every rank."""
+    ranks = leader, follower = _manager(0), _manager(1)
+    shared = _tokens(3 * PAGE_SIZE + 4, seed=0)
+    _cache(ranks, "a", shared)
+    for kv in ranks:
+        _ingest(kv, "b", shared)
+    longer = ARNodeInputs(input_seq_len=len(shared) + 2)
+    assert leader.lease_cached_prefix("b", NODE, WALK)
+
+    assert leader.resolve_cached_prefix("b", NODE, WALK, longer).tokens == 0
+    leader.release_cached_prefix("b", NODE, WALK)
+    assert leader._streams["b"]["main"].chain is not None, "rank 0 dropped the layout before the step that drops it"
+
+    assert _follow(follower, _send(leader, "b"))
+    for kv in ranks:
+        kv.apply_cached_prefix("b", NODE, WALK, longer, kv.resolve_cached_prefix("b", NODE, WALK, longer))
+        assert kv._streams["b"]["main"].chain is None and kv._streams["b"]["main"].lease is None
+        kv.assert_pages_conserved()
+
+
 def test_under_tp_a_stream_keys_its_prompt_only():
     assert _manager(0, world_size=1)._keyed_walks["main"] == {WALK, IMAGE_WALK, "decode"}
     assert _manager(1)._keyed_walks["main"] == {WALK, IMAGE_WALK}, "every keyed walk stays keyed above one rank"
@@ -524,8 +546,7 @@ def test_above_one_rank_a_commit_caches_no_image_end():
 _TP2 = {"node_names": [NODE], "ranks": [0, 1], "tp_size": 2}
 _SP2 = {"node_names": [NODE], "ranks": [0, 1], "sp_size": 2}
 _RECURRENT = RecurrentStateSpec("state", {NODE}, RecurrentStateConfig(
-    num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)}, prefix_slots=4,
-    kv_cache="kv",
+    num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)}, kv_cache="kv",
 ))
 _SHARD = SeqShardSpec("shard", {NODE}, ("main",), 0)
 _COPIES = SeqShardSpec("shard", {NODE}, ("main",), 0)

@@ -655,13 +655,13 @@ def test_a_request_mirrored_on_two_sets_of_replicas_saves_one_share_of_its_promp
     )
 
 
-@pytest.mark.parametrize("prefix_slots, mirrored", [(0, False), (2, True)])
-def test_a_cache_on_a_node_whose_recurrent_pool_keeps_no_snapshots_has_no_mirror(prefix_slots, mirrored):
+@pytest.mark.parametrize("kv_cache, mirrored", [(None, False), ("kv", True)])
+def test_a_cache_on_a_node_whose_recurrent_pool_keeps_no_snapshots_has_no_mirror(kv_cache, mirrored):
     """As Qwen3.5's GDN state beside its KV cache: without snapshots the workers
     keep the node's caches shut, so a mirror would predict hits nothing serves."""
     pool = RecurrentStateSpec(resource_key="state", nodes={"llm"}, config=RecurrentStateConfig(
         num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=None)},
-        prefix_slots=prefix_slots, kv_cache="kv",
+        kv_cache=kv_cache,
     ))
     router = ReplicaRouter(_Model(), [_wg(0, [0, 1])], specs=[_kv_spec(), pool])
     assert bool(_mirrors(router)) == mirrored
