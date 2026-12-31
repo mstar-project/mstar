@@ -751,16 +751,17 @@ class KVAdmission:
             return None if victims is None else self._earmark(Earmark(mark.rid, pages, set()), victims)
 
     def _movers(self, rid: str, newer: Collection[str], older: Collection[str], running: bool) -> list[str]:
-        """The requests whose moves can make room for ``rid``, newest first, and only those that wait holding pages
-        unless ``running``. A preemptible request moves newer ones. A guaranteed one moves older ones too, which may
-        hold what it lent, but none while it asks to be admitted, since its room already counts what they would free."""
+        """The requests whose moves can make room for ``rid``, newest first, and only those that wait holding pages, or
+        an allotment that their reload doesn't fit in, unless ``running``. A preemptible request moves newer ones. A
+        guaranteed one moves older ones too, which may hold what it lent, but none while it asks to be admitted, since
+        its room already counts what they would free."""
         if rid not in self._pool.guaranteed:
             movers = list(newer)
         elif rid not in self._pool.allotments:
             return []
         else:
             movers = [*newer, *older]
-        return movers if running else [other for other in movers if other in self._stalled]
+        return [other for other in movers if running or other in self._stalled or self._kv.on_host(other)]
 
     def _choose(
         self, pages_short: int, candidates: Collection[str], droppable: Callable[[str], bool],

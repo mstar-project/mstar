@@ -533,6 +533,36 @@ def _make_room(kv, droppable) -> Victims | None:
     return None
 
 
+def test_a_request_whose_reload_doesnt_fit_gives_its_allotment_to_an_older_one_that_waits_for_it():
+    """v is admitted back from the host, and before it is reloaded, g is admitted into the pages that moving v would
+    free. x can't move, so g runs short and waits for x's pages and v's. With x gone, v's allotment was all g still
+    waited for, and v's reload waited for the pages g had reserved."""
+    kv = _pool(growth_room=False)
+    kv._cpu_pool = host._HostPool(16)
+    _running(kv, "r", 8, arrival=0)
+    _running(kv, "v", 2, arrival=3)
+    assert _preempt(kv, "r", _short(kv, "r"), droppable=lambda rid: False).to_host == ["v"]
+    _offload(kv, "v")
+    _remove(kv, "r")
+    _running(kv, "x", 4, arrival=1)
+    assert _admitted(kv, "v")
+    _request(kv, "g", 9, arrival=2, guaranteed=True, decodes=PAGE_SIZE)
+    assert _ready(kv, "g")
+    kv._streams["x"]["main"].step_in_flight = True
+    outcome = _step(kv, "g", 9 * PAGE_SIZE)
+    assert not outcome.ok and _preempt(kv, "g", outcome.reason.pages_short, lambda rid: False).waits
+    _runner(kv).readmit("g", NODE)
+    kv._streams["x"]["main"].step_in_flight = False
+    _remove(kv, "x")
+    assert not _ready(kv, "g") and not kv.can_reload("v")
+
+    victims = _make_room(kv, lambda rid: False)
+
+    assert victims is not None and victims.to_ask == ["v"], "g and v wait for each other"
+    _runner(kv).readmit("v", NODE)
+    assert _ready(kv, "g") and _step(kv, "g", 9 * PAGE_SIZE).ok
+
+
 def test_two_waiting_requests_each_have_room_kept_for_them():
     """What o2's drop frees is kept for o1, which no moves cover, and then b is moved for o2. A pool kept room for one
     request at a time, so a newer prompt could take what one of them waits for."""
