@@ -289,6 +289,9 @@ class KVCache:
     (``placement``, from ``PagedKVConfig.place``) a page stores only this rank's
     ``page_slots`` slots, and every range method maps its logical range to them."""
 
+    # whether `clear_end` clears
+    clears_ends = False
+
     def __init__(
         self,
         cfg: PagedKVConfig,
@@ -543,6 +546,12 @@ class KVCache:
             self.tensor[:, dst_page, :end] = self.tensor[:, src_page, :end]
         for t in self.aux.values():
             t[:, dst_page, :end] = t[:, src_page, :end]
+
+    def clear_end(self, page: int, start: int = 0) -> None:
+        """`clear_slots`, on a pool whose requests must not see what an earlier owner of their pages left
+        (`KVManager.clear_grants`)."""
+        if self.clears_ends:
+            self.clear_slots(page, start)
 
     def clear_slots(self, page: int, start: int = 0) -> None:
         """Zero tokens [start, page_size) of one of the first group's pages, every layer it holds (both K and V).

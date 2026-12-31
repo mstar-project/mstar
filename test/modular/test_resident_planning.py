@@ -114,7 +114,7 @@ def _resources(
         ),
         name="kv", joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
     )
-    kv._cg_max_seq_len = 64
+    kv._addressing.reserve(64)
     pool = RecurrentStatePool(device=CPU, config=RecurrentStateConfig(
         num_layers=1, max_slots=pool_slots, blocks={"state": RecurrentBlockConfig(shape=(2,), dtype=torch.float32)},
     ))
@@ -212,7 +212,7 @@ def _replay(res, planner, s, promote=True):
         if promote:
             _promote(res, planner, s)
         planner.flush(ctx.resident_plan)
-    state = res["kv"]._static_plan_state(lease.slot, ("main", 0), bucket.num_tokens)
+    state = res["kv"]._addressing.captured_state(lease.slot, ("main", 0), bucket.num_tokens)
     ck = CGSlotKey(bucket=bucket, slot=lease.slot, label="main")
     s.replays = []
     rope = res["rope"]
@@ -600,7 +600,7 @@ def test_a_real_offload_gives_the_slot_up_and_its_reload_is_written_whole():
         ),
         name="kv", joint_comm_group=None, transfer_engine_info=None, device=device, dtype=torch.float32,
     )
-    kv._cg_max_seq_len = 64
+    kv._addressing.reserve(64)
     planner = ResidentPlanner("n", {WALK}, {"kv": kv}, device, max_bs=2)
     engine = _offload_engine({"kv": kv}, planner)
     kv.ingest_request(1, KVReqConfig())
@@ -1604,7 +1604,7 @@ def _pool(name: str, max_seq_len: int = 512, max_num_pages: int = 64) -> KVManag
         ),
         name=name, joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
     )
-    kv._cg_max_seq_len = 64
+    kv._addressing.reserve(64)
     return kv
 
 
@@ -1681,7 +1681,7 @@ def _decoder_step(res, planner, rids, slot, bs, context_span=0):
     ck = CGSlotKey(bucket=bucket, slot=slot, label="main")
     out.positions = res["rope"]._static_pos_ids[ck][:bs].tolist()
     for key in ("kv", "ctx") if context_span else ("kv",):
-        state = res[key]._static_plan_state(slot, ("main", 0), bucket.num_tokens)
+        state = res[key]._addressing.captured_state(slot, ("main", 0), bucket.num_tokens)
         setattr(out, f"{key}_pages", state.token_to_page[:bs].tolist())
         setattr(out, f"{key}_offsets", state.token_to_cache[:bs].tolist())
     if planner is not None:
@@ -1979,6 +1979,21 @@ def test_a_bucket_is_host_plan_free_only_when_every_attention_reads_the_tables(a
     step = SubmoduleStep(steps={}, segments=[Segment(1, "main", 1)])
     planner.gather(planner.capture_step(BucketKey(WALK, 1, 1), 0, step))
     assert (BucketKey(WALK, 1, 1) in planner.host_plan_free) is free
+
+
+@pytest.mark.parametrize("skips", ["host_plan_free", "lengths_only"])
+def test_a_step_that_skips_its_host_plan_leaves_nothing_staged_in_its_slot(skips):
+    """Its graph writes the slot's addressing all the same, so a later step on the slot has to stage its own."""
+    kv, bucket, plan, forgot = _kv(256, 64), BucketKey(WALK, 1, 1), object(), []
+    kv._addressing.forget = forgot.append
+    kv._resident, kv._lengths_plan = SimpleNamespace(key="kv"), (plan, {})
+    skipped = {"host_plan_free": set(), "lengths_only": set()}
+    skipped[skips] = {bucket if skips == "host_plan_free" else (bucket, "kv")}
+    kv.plan(None, SimpleNamespace(
+        plan_phase="plan", is_preplan=False, resident=SimpleNamespace(**skipped), resident_plan=plan,
+        slot_lease=SimpleNamespace(slot=3, bucket=bucket),
+    ))
+    assert forgot == [3]
 
 
 def test_cross_attention_over_its_own_context_pool_runs_on_the_planner():

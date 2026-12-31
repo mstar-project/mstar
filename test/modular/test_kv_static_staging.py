@@ -32,7 +32,7 @@ def kv(monkeypatch):
         name="kv", joint_comm_group=None, transfer_engine_info=None,
         device=torch.device("cuda"), dtype=torch.float32,
     )
-    kv._cg_max_seq_len = 16
+    kv._addressing.reserve(16)
     return kv
 
 
@@ -42,60 +42,60 @@ def _staged(kv, state):
 
 
 def test_one_copy_padded(kv):
-    s4 = kv._static_plan_state(0, "main", 4)
+    s4 = kv._addressing.captured_state(0, "main", 4)
     assert s4.staging.data_ptr() == s4.token_to_page.data_ptr()
-    copies = kv._plan_stager.copies
-    kv._stage_static(s4, [5, 6], [1, 2], 2)
-    assert kv._plan_stager.copies == copies + 1
+    copies = kv._addressing._stager.copies
+    kv._addressing._stage(s4, [5, 6], [1, 2])
+    assert kv._addressing._stager.copies == copies + 1
     assert _staged(kv, s4) == ([5, 6, SINK_PAGE, SINK_PAGE], [1, 2, 0, 0])
     assert s4.total_tokens == 2
-    kv._stage_static(s4, [5, 7], [1, 2], 2)
+    kv._addressing._stage(s4, [5, 7], [1, 2])
     assert _staged(kv, s4) == ([5, 7, SINK_PAGE, SINK_PAGE], [1, 2, 0, 0])
 
 
 def test_a_step_that_writes_nothing_copies_only_into_a_dirty_buffer(kv):
-    s2, s4 = kv._static_plan_state(0, "main", 2), kv._static_plan_state(0, "main", 4)
-    copies = kv._plan_stager.copies
+    s2, s4 = kv._addressing.captured_state(0, "main", 2), kv._addressing.captured_state(0, "main", 4)
+    copies = kv._addressing._stager.copies
     # a new buffer is allocated zeroed: nothing to copy at either length
-    kv._stage_static(s4, (), (), 0)
-    kv._stage_static(s2, (), (), 0)
-    assert kv._plan_stager.copies == copies and s2.total_tokens == 0
-    kv._stage_static(s2, [5], [1], 1)
-    kv._stage_static(s4, (), (), 0)
-    assert kv._plan_stager.copies == copies + 2
+    kv._addressing._stage(s4, [], [])
+    kv._addressing._stage(s2, [], [])
+    assert kv._addressing._stager.copies == copies and s2.total_tokens == 0
+    kv._addressing._stage(s2, [5], [1])
+    kv._addressing._stage(s4, [], [])
+    assert kv._addressing._stager.copies == copies + 2
     assert _staged(kv, s4) == ([SINK_PAGE] * 4, [0] * 4)
-    kv._stage_static(s2, (), (), 0)
-    assert kv._plan_stager.copies == copies + 2
+    kv._addressing._stage(s2, [], [])
+    assert kv._addressing._stager.copies == copies + 2
 
 
 def test_capture_lengths_share_a_slots_buffer(kv):
-    s2, s4 = kv._static_plan_state(0, "main", 2), kv._static_plan_state(0, "main", 4)
+    s2, s4 = kv._addressing.captured_state(0, "main", 2), kv._addressing.captured_state(0, "main", 4)
     assert s2.staging.data_ptr() == s4.staging.data_ptr()
-    kv._stage_static(s4, [9, 9, 9, 9], [3, 3, 3, 3], 4)
-    kv._stage_static(s2, [5], [1], 1)
+    kv._addressing._stage(s4, [9, 9, 9, 9], [3, 3, 3, 3])
+    kv._addressing._stage(s2, [5], [1])
     assert _staged(kv, s2) == ([5, SINK_PAGE], [1, 0])
-    kv._stage_static(s4, [9, 9, 9, 9], [3, 3, 3, 3], 4)
+    kv._addressing._stage(s4, [9, 9, 9, 9], [3, 3, 3, 3])
     assert _staged(kv, s4) == ([9, 9, 9, 9], [3, 3, 3, 3])
     # another slot or label has its own buffer
-    assert kv._static_plan_state(1, "main", 4).staging.data_ptr() != s4.staging.data_ptr()
-    assert kv._static_plan_state(0, "ctx", 4).staging.data_ptr() != s4.staging.data_ptr()
+    assert kv._addressing.captured_state(1, "main", 4).staging.data_ptr() != s4.staging.data_ptr()
+    assert kv._addressing.captured_state(0, "ctx", 4).staging.data_ptr() != s4.staging.data_ptr()
     with pytest.raises(ValueError):
-        kv._stage_static(s2, [1, 2, 3], [0, 0, 0], 3)
+        kv._addressing._stage(s2, [1, 2, 3], [0, 0, 0])
 
 
 def test_an_eager_write_uploads_its_addressing_in_one_copy(kv):
     """Two rows appending 3 and 2 tokens after 5 and 0 stored ones (page size
     4): the addressing lands on the device whole, from one stager copy."""
-    from mstar.engine.resources.kv.plan import PagedIndptrs
+    from mstar.engine.resources.kv.plan import KVPlanOutput, PagedIndptrs
 
     i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
     indptrs = PagedIndptrs(
         qo_indptr=i32([0, 3, 5]), paged_kv_indptr=i32([0, 2, 3]), paged_kv_indices=i32([7, 9, 4]),
         paged_kv_last_page_len=i32([4, 2]), kv_lens=None,
     )
-    copies = kv._plan_stager.copies
-    state = kv._host_plan_state(indptrs, 5, 4, placement=None)
-    assert kv._plan_stager.copies == copies + 1
+    copies = kv._addressing._stager.copies
+    state = kv._addressing.build({"main": KVPlanOutput(indptrs, decode=False)}, 0, None)["main", 0]
+    assert kv._addressing._stager.copies == copies + 1
     torch.cuda.synchronize()
     assert state.token_to_page.is_cuda and state.total_tokens == 5
     assert state.token_to_page.tolist() == [9, 9, 9, 4, 4]

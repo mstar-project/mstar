@@ -348,7 +348,7 @@ def test_every_bucket_is_sized_whatever_the_pools_size(measured, monkeypatch):
         name="kv", joint_comm_group=None, transfer_engine_info=None,
         device=torch.device("cpu"), dtype=torch.float32,
     )
-    kv._cg_max_seq_len = 40
+    kv._addressing.reserve(40)
     free = kv._arena.num_free
     # 3 pages, and 13: more than the pool's 7
     fits, wide = _bucket("mixed", 2, 8), _bucket("mixed", 4, 40)

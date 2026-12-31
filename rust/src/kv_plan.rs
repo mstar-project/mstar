@@ -1,5 +1,5 @@
 //! A KV plan label's index arrays, built from per-row columns in one call
-//! (`KVManager._plan_label`, through `PageArena.plan_columns`).
+//! (`KVPlanner._plan_label`, through `PageArena.plan_columns`).
 //!
 //! Per row of the step: the pages its stream holds, its length after the step
 //! and its span. This computes FlashInfer's four index arrays, the host
@@ -87,7 +87,7 @@ pub fn plan_columns<'a>(
 /// tokens to each row after what it stores: `out[..total]` the pages,
 /// `out[total..]` the offsets in them. The arrays are a plan label's
 /// FlashInfer arrays (`qo_indptr`, `paged_kv_indptr`, `paged_kv_indices`,
-/// `paged_kv_last_page_len`); `KVManager._packed_addressing` is the numpy
+/// `paged_kv_last_page_len`); `addressing._packed_addressing` is the numpy
 /// version.
 pub fn packed_addressing(
     qo: &[i32],

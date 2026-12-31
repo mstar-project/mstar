@@ -164,9 +164,9 @@ def test_a_capture_row_opened_before_the_pool_grew_writes_the_new_pages():
     kv = _pool()
     _write(kv, "row", 128)
     kv.reset_request("row", free=True)
-    kv._extend_sink_pages(3)
+    kv._planner.extend_sink(3)
     kv.grow(4)
-    assert len(kv._sink_pages) == 3, "a padded step points its spare rows at these"
+    assert len(kv._planner._sink_pages) == 3, "a padded step points its spare rows at these"
     step, ctx = KVStep(segments=(Segment("row", "main", 128),)), StepContext(("row",), "walk", 0, False)
     assert kv.admit(step, ctx).ok
     kv.plan(step, ctx)

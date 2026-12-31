@@ -110,7 +110,7 @@ class _Node:
             for name in ("kv", *extra)
         }
         for pool in self.pools.values():
-            pool._cg_max_seq_len = 64
+            pool._addressing.reserve(64)
         self.kv = self.pools["kv"]
         self.rope = RopeManager(PositionConfig(kv_cache="kv"), CPU, max_seq_len=256, head_dim=8)
         # page-locked memory needs a GPU, and nothing here copies out of it asynchronously
@@ -225,7 +225,7 @@ class _Node:
                 truth[r] += kept_in[name][r]
 
     def _check_addressing(self, rids, bucket: BucketKey, slot: int) -> None:
-        state = self.kv._static_plan_state(slot, ("main", 0), bucket.num_tokens)
+        state = self.kv._addressing.captured_state(slot, ("main", 0), bucket.num_tokens)
         pages = state.token_to_page[: bucket.num_tokens].view(bucket.bs, SPAN)
         offsets = state.token_to_cache[: bucket.num_tokens].view(bucket.bs, SPAN)
         positions = self.rope._static_pos_ids[CGSlotKey(bucket=bucket, slot=slot, label="main")]
@@ -243,7 +243,7 @@ class _Node:
         """The window group's writes off its ring, and every page of the window the block's first query sees (from
         its row's device length, the last ``window`` entries up to it) held by the host's stream and at its column
         of the ring."""
-        state = self.kv._static_plan_state(slot, ("main", 1), bucket.num_tokens)
+        state = self.kv._addressing.captured_state(slot, ("main", 1), bucket.num_tokens)
         pages = state.token_to_page[: bucket.num_tokens].view(bucket.bs, SPAN)
         offsets = state.token_to_cache[: bucket.num_tokens].view(bucket.bs, SPAN)
         group = self.kv._resident.windows[0]

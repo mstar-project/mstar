@@ -126,7 +126,7 @@ def _manager(rank: int, cfg: PagedKVConfig) -> KVManager:
         transfer_engine_info=None, device=CPU, dtype=torch.float32,
     )
     kv.enable_prefix_cache(ROOT, WALKS)
-    kv._cg_max_seq_len = 64
+    kv._addressing.reserve(64)
     return kv
 
 

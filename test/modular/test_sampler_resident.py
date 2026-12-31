@@ -119,7 +119,7 @@ class _Node:
                 ),
                 name="kv", joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
             )
-            self.kv._cg_max_seq_len = 64
+            self.kv._addressing.reserve(64)
             resources["kv"] = self.kv
         self.sampler = SamplerResource(vocab_size=V, enable_repetition_penalty=True, device=CPU)
         self.sampler.enable_device_loopback_reader()

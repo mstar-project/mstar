@@ -2441,7 +2441,7 @@ class Cosmos3DiTSubmodule(ARNodeSubmodule):
             # (declare_step replicates it per label), but the combined plan
             # commits both branches' tokens, so the static buffer needs double
             # the capacity or the real replay's KV plan overruns it
-            # (KVPlanState.copy_ shape mismatch).
+            # (`WriteAddressing` refuses it).
             total_tokens_multiplier=regime.tokens_multiplier,
         )
 

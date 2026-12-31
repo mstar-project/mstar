@@ -86,7 +86,11 @@ def test_kv_snapshot_finishes_to_the_eager_publication():
     kv = _manager()
     kv.ingest_request("r0", None)
     _grow(kv, "r0", 40)
+    pages = list(kv._streams["r0"]["main"].page_indices)
     eager = kv.publish("r0", "node", "w")
+    # both go through one path, so hold it to the stream
+    assert len(pages) == 3 and _seq(eager).page_indices == pages
+    assert _seq(eager).latest_kv_transfer_info == (OWN_HANDLE, 40, tuple(pages))
     snap = kv.publish_snapshot_for_step("r0", "node", "w")
     lazy = kv.publish_from_snapshot("r0", snap, "node", "w")
     assert _seq(lazy).seq_len == _seq(eager).seq_len == 40

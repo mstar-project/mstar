@@ -245,7 +245,6 @@ def test_a_token_the_model_throws_away_is_not_keyed(monkeypatch, kept):
     out = _step(engine, "prefill", {"a": {"text_inputs": [ids]}})
 
     kv = engine._resources[KV_CACHE]
-    kv.flush_chain_backlog()
     sampled = out["a"]["new_token"][0].reshape(-1).tolist()
     page = kv.config.tokens_per_page
     assert kv._streams["a"]["main"].chain.unkeyed == ids.tolist()[len(ids) // page * page:] + (sampled if kept else [])

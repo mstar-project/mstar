@@ -54,7 +54,7 @@ def _manager() -> KVManager:
         name="kv", joint_comm_group=None, transfer_engine_info=None,
         device=torch.device("cpu"), dtype=torch.float32,
     )
-    kv._cg_max_seq_len = BUCKET.num_tokens
+    kv._addressing.reserve(BUCKET.num_tokens)
     return kv
 
 
@@ -111,7 +111,7 @@ def test_the_captured_attention_wrapper_holds_every_page_the_capture_names(monke
         device=torch.device("cpu"), dtype=torch.float32,
     )
     bucket = BucketKey(graph_walk="prefill_text", bs=1, num_tokens=8192)
-    kv._cg_max_seq_len = bucket.num_tokens
+    kv._addressing.reserve(bucket.num_tokens)
     kv.ingest_capture_row(-1)
     step = KVStep(segments=(Segment(-1, "main", 8192),))
     ctx = StepContext(
@@ -144,7 +144,7 @@ def test_the_captured_mla_wrapper_holds_every_page_the_capture_names(monkeypatch
         device=torch.device("cpu"), dtype=torch.float32,
     )
     bucket = BucketKey(graph_walk="prefill_text", bs=1, num_tokens=8192)
-    kv._cg_max_seq_len = bucket.num_tokens
+    kv._addressing.reserve(bucket.num_tokens)
     kv.ingest_capture_row(-1)
     step = KVStep(segments=(Segment(-1, "main", 8192),))
     ctx = StepContext(

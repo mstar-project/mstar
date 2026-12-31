@@ -1,4 +1,4 @@
-"""A plan built from columns (``KVManager._plan_label``) equals the one built
+"""A plan built from columns (``KVPlanner._plan_label``) equals the one built
 from per-row views, whatever the streams went through, on either page arena."""
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from mstar.engine.resources.kv import arena as arena_mod  # noqa: E402
 from mstar.engine.resources.kv import manager as manager_mod  # noqa: E402
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig  # noqa: E402
 from mstar.engine.resources.kv.manager import KVManager  # noqa: E402
-from mstar.engine.resources.kv.plan import group_by_plan_label  # noqa: E402
+from mstar.engine.resources.kv.plan import KVPlanOutput, build_paged_indptrs, group_by_plan_label  # noqa: E402
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext  # noqa: E402
 
 PAGE = 4
@@ -52,7 +52,7 @@ def _manager() -> KVManager:
         name="kv", joint_comm_group=None, transfer_engine_info=None,
         device=torch.device("cpu"), dtype=torch.float32,
     )
-    kv._cg_max_seq_len = 64
+    kv._addressing.reserve(64)
     return kv
 
 
@@ -131,6 +131,7 @@ def test_a_columnar_plan_equals_the_per_row_plan(seed, plan_backend):
         # the two labels as one plan label (a combined CFG plan) or each its own
         combined = {LABELS: "both"} if rng.random() < 0.5 else {}
         for _label, group in group_by_plan_label(tuple(segs), combined).items():
-            columns = kv._plan_label(group, {}, ctx, sink, None)
-            per_row = kv._plan_output(kv._sequence_views(group, {}, ctx, sink), PAGE, None)
+            columns = kv._planner._plan_label(group, {}, ctx, sink, None)
+            views = kv._planner._views(group, {}, ctx, sink)
+            per_row = KVPlanOutput(cpu_indptrs=build_paged_indptrs(views, PAGE), views=views)
             _same(columns, per_row)
