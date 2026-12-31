@@ -23,6 +23,7 @@ import pytest
 sys.path.insert(0, ".")
 
 pytest.importorskip("aiohttp")
+pytest.importorskip("websockets")  # request_path imports it
 
 from test_eval_compare import RUN, chat_model, fake_cargo, fake_tree, finish, write_arm  # noqa: E402,F401
 

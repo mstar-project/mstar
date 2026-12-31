@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import yaml
+from audio_requirements import requires_wav_decoder
 
 from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig, PackedAcceleratorGraphConfig
 from mstar.engine.engine import ExecutingBatch
@@ -244,30 +245,41 @@ def _wav_bytes(seconds: float = 0.5, rate: int = 24000) -> bytes:
     return buf.getvalue()
 
 
-def test_speech_adapter_fetches_a_reference_url_only_when_the_server_allows(tmp_path, monkeypatch):
+REF_URL = "http://example.invalid/ref.wav"
+
+
+def _speech_from_a_url(tmp_path, monkeypatch, fetched: list):
+    """The adapter's request for a clip at ``REF_URL``, whose fetch is recorded in ``fetched``."""
     from mstar.api_server import media_io
     from mstar.api_server.openai.adapters import ChatterboxAdapter
 
-    req = SimpleNamespace(
-        input="Hi", voice=None, temperature=None, top_p=None, seed=None,
-        model_extra={"ref_audio": "http://example.invalid/ref.wav"},
-    )
-    fetched = []
-    clip = tmp_path / "fetched.wav"
-
     def fetch(url, upload_dir):
         fetched.append(url)
+        clip = tmp_path / "fetched.wav"
         clip.write_bytes(_wav_bytes())
         return "audio", str(clip)
 
     monkeypatch.setattr(media_io, "save_remote_url", fetch)
+    req = SimpleNamespace(
+        input="Hi", voice=None, temperature=None, top_p=None, seed=None, model_extra={"ref_audio": REF_URL},
+    )
+    return ChatterboxAdapter().speech_to_request(req, tmp_path)
+
+
+def test_speech_adapter_fetches_no_reference_url_unless_the_server_allows(tmp_path, monkeypatch):
     monkeypatch.delenv("MSTAR_ALLOW_REMOTE", raising=False)
+    fetched = []
     with pytest.raises(ValueError, match="Remote media fetch is disabled"):
-        ChatterboxAdapter().speech_to_request(req, tmp_path)
+        _speech_from_a_url(tmp_path, monkeypatch, fetched)
     assert fetched == []
+
+
+@requires_wav_decoder
+def test_speech_adapter_fetches_a_reference_url_when_the_server_allows(tmp_path, monkeypatch):
     monkeypatch.setenv("MSTAR_ALLOW_REMOTE", "1")
-    args = ChatterboxAdapter().speech_to_request(req, tmp_path)
-    assert fetched == ["http://example.invalid/ref.wav"] and args.file_paths == {"audio": [str(clip)]}
+    fetched = []
+    args = _speech_from_a_url(tmp_path, monkeypatch, fetched)
+    assert fetched == [REF_URL] and args.file_paths == {"audio": [str(tmp_path / "fetched.wav")]}
 
 
 def test_speech_adapter_refuses_server_paths(tmp_path):
@@ -292,7 +304,7 @@ def test_speech_adapter_refuses_server_paths(tmp_path):
             request(ref)
 
 
-def test_speech_adapter_maps_voice_and_reference_audio(tmp_path):
+def test_speech_adapter_maps_voice_and_settings(tmp_path):
     from mstar.api_server.openai.adapters import ChatterboxAdapter
 
     req = SimpleNamespace(
@@ -305,6 +317,11 @@ def test_speech_adapter_maps_voice_and_reference_audio(tmp_path):
     assert args.model_kwargs["voice"] == "default"
     assert args.model_kwargs["exaggeration"] == 0.8 and args.model_kwargs["cfg_weight"] == 0.3
     assert args.model_kwargs["temperature"] == 0.7 and args.model_kwargs["seed"] == 3
+
+
+@requires_wav_decoder
+def test_speech_adapter_saves_reference_audio(tmp_path):
+    from mstar.api_server.openai.adapters import ChatterboxAdapter
 
     req = SimpleNamespace(
         input="Hi", voice=None, temperature=None, top_p=None, seed=None,

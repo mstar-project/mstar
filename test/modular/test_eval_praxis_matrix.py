@@ -6,16 +6,17 @@ import asyncio
 import time
 from argparse import Namespace
 
-import aiohttp
 import numpy as np
 import pytest
-from aiohttp import web
 
-from benchmark.eval.datasets import Item
-from benchmark.eval.e2e import arm, checks
-from benchmark.eval.e2e.manifest import load
-from benchmark.eval.suites.e2e import E2ESuite
-from benchmark.eval.suites.praxis_wire import (
+aiohttp = pytest.importorskip("aiohttp")
+from aiohttp import web  # noqa: E402
+
+from benchmark.eval.datasets import Item  # noqa: E402
+from benchmark.eval.e2e import arm, checks  # noqa: E402
+from benchmark.eval.e2e.manifest import load  # noqa: E402
+from benchmark.eval.suites.e2e import E2ESuite  # noqa: E402
+from benchmark.eval.suites.praxis_wire import (  # noqa: E402
     ProtocolError,
     _commands,
     _openpi_observation,
@@ -106,6 +107,7 @@ def test_warm_positronic_payload_passes_the_real_e5_decoder_and_ready_config():
 
 
 def test_cold_openpi_probe_saves_21x10_actions(tmp_path):
+    pytest.importorskip("websockets")  # praxis_wire connects with it
     seen = []
 
     async def handle(request):
@@ -138,6 +140,7 @@ def test_cold_openpi_probe_saves_21x10_actions(tmp_path):
 
 
 def test_positronic_probe_checks_warm_reset_and_phase_latency(tmp_path):
+    pytest.importorskip("websockets")  # praxis_wire connects with it
     seen = []
 
     async def handle(request):
