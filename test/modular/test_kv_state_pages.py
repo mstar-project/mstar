@@ -607,3 +607,16 @@ def test_a_copy_back_that_fails_to_launch_files_nothing_and_its_prompt_is_comput
     kv._cpu_pool.land()
     assert test_kv_host_index._ready(kv, "c")
     assert test_kv_host_index._probe(kv, "c", PROMPT + [7]) == 6 * HOST_PAGE and not _poisoned(kv, kv._index.pages())
+
+
+def test_a_failed_copy_back_with_no_event_to_wait_on_stops_the_worker(monkeypatch):
+    """`fetch` ends by recording its event, so what failed there can fail again. Its request would wait forever."""
+    kv, *_ = _poisoned_chat_on_host(monkeypatch)
+
+    def fails(*args):
+        raise RuntimeError("the device is lost")
+
+    kv._cpu_pool.fetch = kv._cpu_pool.record = fails
+    test_kv_host_index._ingest(kv, "b", PROMPT + [7])
+    with pytest.raises(SystemExit, match="no event could be recorded"):
+        test_kv_host_index._ready(kv, "b")
