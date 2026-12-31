@@ -3062,6 +3062,8 @@ class KVManager(AttentionResource):
         laps = PhaseLaps(f"{ctx.plan_phase}.{self.name}.")
         self.reset_default_cursors()
         if ctx.resident is not None:
+            # the replay fills the slot's addressing, so no later step may skip staging it
+            self._addressing.forget(ctx.slot_lease.slot)
             bucket = ctx.slot_lease.bucket
             if bucket in ctx.resident.host_plan_free:
                 # nothing reads a plan of this step, and its graph fills the addressing
@@ -3115,12 +3117,6 @@ class KVManager(AttentionResource):
         laps.lap("full")
         if ctx.resident is None:
             self._build_addressing(res, step, ctx)
-        else:
-            # the replay fills the slot's addressing (a stream the step only
-            # reads has none), so no reuse may skip re-staging it
-            for label in res:
-                for group in range(len(self._groups)):
-                    self._addressing.forget(ctx.slot_lease.slot, (label, group))
         laps.lap("setup_states")
         self._mark_preplanned(step, ctx, res)
         return res

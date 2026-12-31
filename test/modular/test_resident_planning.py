@@ -1980,6 +1980,21 @@ def test_a_bucket_is_host_plan_free_only_when_every_attention_reads_the_tables(a
     assert (BucketKey(WALK, 1, 1) in planner.host_plan_free) is free
 
 
+@pytest.mark.parametrize("skips", ["host_plan_free", "lengths_only"])
+def test_a_step_that_skips_its_host_plan_leaves_nothing_staged_in_its_slot(skips):
+    """Its graph writes the slot's addressing all the same, so a later step on the slot has to stage its own."""
+    kv, bucket, plan, forgot = _kv(256, 64), BucketKey(WALK, 1, 1), object(), []
+    kv._addressing.forget = forgot.append
+    kv._resident, kv._lengths_plan = SimpleNamespace(key="kv"), (plan, {})
+    skipped = {"host_plan_free": set(), "lengths_only": set()}
+    skipped[skips] = {bucket if skips == "host_plan_free" else (bucket, "kv")}
+    kv.plan(None, SimpleNamespace(
+        plan_phase="plan", is_preplan=False, resident=SimpleNamespace(**skipped), resident_plan=plan,
+        slot_lease=SimpleNamespace(slot=3, bucket=bucket),
+    ))
+    assert forgot == [3]
+
+
 def test_cross_attention_over_its_own_context_pool_runs_on_the_planner():
     from mstar.engine.resources.attn.cross import FlashInferCrossManager
 
