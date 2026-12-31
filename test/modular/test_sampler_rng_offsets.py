@@ -123,6 +123,22 @@ def test_a_recycled_slot_starts_at_zero(drawn, ingraph):
         res.remove_request(RID + 1)
 
 
+def test_a_recycled_handle_clears_offset_config_and_penalty():
+    """Removing and re-ingesting the same handle resets offset, config, penalty membership, and mask."""
+    res = SamplerResource(vocab_size=16, enable_repetition_penalty=True, device=torch.device("cpu"))
+    res.ingest_request(RID, SamplingReqConfig(repetition_penalty=1.3))
+    res._sampler.get_token_mask(RID).add_tokens(5)
+    res._sampler._step_offset[RID] += 1
+    res.remove_request(RID)
+
+    res.ingest_request(RID, SamplingReqConfig(temperature=0.5))
+
+    assert res._sampler._step_offset[RID] == 0
+    assert res._sampler._sampling_config[RID].temperature == pytest.approx(0.5)
+    assert RID not in res._penalty_rids
+    assert not res._sampler.get_token_mask(RID)._seen_token_mask.any()
+
+
 @pytest.mark.parametrize("spec,fused_draw", [({}, True), ({"enable_min_p": True}, False)], ids=["plain", "min_p"])
 def test_eager_and_captured_steps_pick_the_same_draw_kernel(monkeypatch, ingraph, spec, fused_draw):
     """The draw kernel is the node's: a node that enables min-p draws through

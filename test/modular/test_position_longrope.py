@@ -22,7 +22,7 @@ from mstar.engine.resources.position.config import (
     PositionStep,
 )
 from mstar.engine.resources.position.manager import LongRopeManager, PositionManager, RopeManager
-from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
+from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
 
 MAX_SEQ_LEN = 64
 ROTARY_DIM = 16
@@ -130,13 +130,16 @@ def test_a_prefix_hit_resumes_on_the_requests_table():
 
 
 def test_a_recycled_handle_starts_on_the_short_table():
-    """Handles are recycled (AGENTS.md invariant 14): the long choice goes with the request."""
+    """Handles are recycled (AGENTS.md invariant 14): the long choice and counter go with the request."""
     rope = manager()
     rope.ingest_request(1, PositionReqConfig(max_position=100))
+    ctx = StepContext(request_ids=(1,), graph_walk="decode", slot=0, capture=False)
+    rope.commit(PositionStep(segments=(Segment(1, "main", 4),)), ctx)
     rope.remove_request(1)
     rope.ingest_request(1, None)
-    plan_step(rope, [(1, "main", 1)])
-    assert rope._current_table_ids["main"].tolist() == [0]
+    positions = plan_step(rope, [(1, "main", 2)])
+    assert positions["main"].tolist() == [0, 1]
+    assert rope._current_table_ids["main"].tolist() == [0, 1]
 
     rope.ingest_request(1, PositionReqConfig(max_position=100))
     rope.ingest_request(1, PositionReqConfig(max_position=3))  # re-opened under a new config

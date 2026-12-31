@@ -176,6 +176,21 @@ def test_align_one_and_two_kernel_paths_agree_with_the_torch_reference(num_token
     assert pairs(got[0], got[1]) == pairs(want[0], want[1])
 
 
+def test_per_token_group_quant_fp8_roundtrip():
+    from mstar.utils.quant_fp8 import per_token_group_quant_fp8
+
+    torch.manual_seed(2)
+    x = torch.randn(64, 256, device=DEVICE).to(torch.bfloat16)
+    x_q, x_s = per_token_group_quant_fp8(x, 128)
+
+    assert x_q.dtype == FP8
+    assert x_s.dtype == torch.float32 and x_s.shape == (64, 2)
+    deq = x_q.to(torch.float32) * x_s.repeat_interleave(128, dim=1)
+    # e4m3's 3-bit mantissa bounds the relative error at 2^-4 once the group
+    # scale is divided out; atol covers the subnormal tail near zero.
+    torch.testing.assert_close(deq, x.to(torch.float32), rtol=0.07, atol=1e-3)
+
+
 @pytest.mark.parametrize("swiglu_limit", [None, 10.0])
 @pytest.mark.parametrize("rows,inter", [(1, 768), (64, 768), (300, 256), (7, 384)])
 def test_act_and_mul_quant_is_the_two_kernels_bit_for_bit(rows, inter, swiglu_limit):
