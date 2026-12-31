@@ -194,12 +194,14 @@ class Move(NamedTuple):
     kind: MoveKind
     # A move applies to the KV resource keyed `pool`, or, when `pool` is empty, to the whole of node `node`.
     # `count` is the number of pages of a RESERVE, an EARMARK or an ALLOT (below zero for pages given up), the pages a
-    # GUARANTEE or a WAIT asks for, 1 for an UNRESERVE whose RESERVE made the allotment rather than grew it, and the
-    # tokens a DROP's rebuild writes.
+    # GUARANTEE or a WAIT asks for, 1 for an UNRESERVE whose RESERVE made the allotment rather than grew it, the tokens
+    # a DROP's rebuild writes, the pages of the stream `label` a FETCH ends at, the pages of a TAKE, and the copies of a
+    # FILE or an ARRIVE. Those last three name no request.
     pool: str = ""
     count: int = 0
     victims: tuple[str, ...] = ()
     node: str = ""
+    label: str = ""
 
 
 @dataclass
@@ -229,6 +231,7 @@ class OffloadDelta:
     counts: list[int] = field(default_factory=list)
     victims: list[list[str]] = field(default_factory=list)
     nodes: list[str] = field(default_factory=list)
+    labels: list[str] = field(default_factory=list)
 
     @classmethod
     def new(cls) -> "OffloadDelta":
@@ -236,7 +239,7 @@ class OffloadDelta:
 
     def add(
         self, kind: MoveKind, rid: str, pool: str = "", count: int = 0, victims: Sequence[str] = (), node: str = "",
-        at: int | None = None,
+        at: int | None = None, label: str = "",
     ):
         """Append the move, or put it ahead of the moves from index ``at`` on."""
         at = len(self) if at is None else at
@@ -246,13 +249,14 @@ class OffloadDelta:
         self.counts.insert(at, count)
         self.victims.insert(at, list(victims))
         self.nodes.insert(at, node)
+        self.labels.insert(at, label)
 
     def cancel(self, rid: str, kind: MoveKind, pool: str) -> bool:
         """Drop the last move if it is ``kind`` on ``rid`` in ``pool`` and moves no victims, and return whether a move
         was dropped."""
         if not (self.rids and (self.rids[-1], self.kinds[-1], self.pools[-1]) == (rid, kind, pool)) or self.victims[-1]:
             return False
-        for column in (self.rids, self.kinds, self.pools, self.counts, self.victims, self.nodes):
+        for column in self._columns():
             column.pop()
         return True
 
@@ -264,6 +268,7 @@ class OffloadDelta:
             return
         return Move(
             self.rids[0], self.kinds[0], self.pools[0], self.counts[0], tuple(self.victims[0]), self.nodes[0],
+            self.labels[0],
         )
 
     def pop_left(self) -> Move | None:
@@ -271,7 +276,7 @@ class OffloadDelta:
             return None
         return Move(
             self.rids.pop(0), self.kinds.pop(0), self.pools.pop(0), self.counts.pop(0), tuple(self.victims.pop(0)),
-            self.nodes.pop(0),
+            self.nodes.pop(0), self.labels.pop(0),
         )
 
     def copy(self) -> "OffloadDelta":
@@ -279,10 +284,7 @@ class OffloadDelta:
 
         One per follower: each replays at its own pace, popping as it goes.
         """
-        return OffloadDelta(
-            list(self.rids), list(self.kinds), list(self.pools), list(self.counts), list(self.victims),
-            list(self.nodes),
-        )
+        return OffloadDelta(*map(list, self._columns()))
 
     def take(self) -> "OffloadDelta":
         """Hand the queue over and leave this one empty.
@@ -291,17 +293,16 @@ class OffloadDelta:
         engine keeps its journal) sees it emptied.
         """
         taken = self.copy()
-        for column in (self.rids, self.kinds, self.pools, self.counts, self.victims, self.nodes):
+        for column in self._columns():
             column.clear()
         return taken
 
     def extend(self, other: "OffloadDelta") -> None:
-        self.rids.extend(other.rids)
-        self.kinds.extend(other.kinds)
-        self.pools.extend(other.pools)
-        self.counts.extend(other.counts)
-        self.victims.extend(other.victims)
-        self.nodes.extend(other.nodes)
+        for column, others in zip(self._columns(), other._columns(), strict=True):
+            column.extend(others)
+
+    def _columns(self) -> tuple[list, ...]:
+        return self.rids, self.kinds, self.pools, self.counts, self.victims, self.nodes, self.labels
 
 
 @dataclass

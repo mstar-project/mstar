@@ -144,6 +144,7 @@ def _rank(
             warmup_all=lambda: None, boot_memory=lambda: None, remove_request=_tear_down,
             get_engine=lambda node: SimpleNamespace(
                 frees_at_commit=lambda node: frees_at_commit, owes_moves=lambda: False,
+                order_host_copies=lambda: log.append(("host copies",)),
             ),
         ),
         communicator=SimpleNamespace(send=_send, wait_for_work=lambda timeout: None),
@@ -253,7 +254,7 @@ def test_rank_0_holds_a_removal_until_a_step_carries_its_journal(monkeypatch):
     w.lockstep._led, w.lockstep._followers = frozenset({NODE}), {NODE: ["rank1"]}
     owed = set()
     w.engine_manager.get_engine = lambda node: SimpleNamespace(
-        owes_moves=lambda: bool(owed), frees_at_commit=lambda node: False,
+        owes_moves=lambda: bool(owed), frees_at_commit=lambda node: False, order_host_copies=lambda: None,
     )
     broadcast, process = w.lockstep.broadcast, w.ingest.process_messages
 
@@ -442,31 +443,6 @@ def test_a_follower_that_drops_a_step_tears_down_before_it_takes_the_next(monkey
     assert log.index(("teardown", "gone")) < log.index(("admit", 2)), log
 
 
-@pytest.mark.parametrize("tp_rank", [0, 1], ids=["rank_0", "follower"])
-def test_every_rank_gives_back_a_refused_steps_leases_before_it_moves_a_page(monkeypatch, tp_rank):
-    """Rank 0 measures the rows again for the retry, and gives back the lease of one it leaves out. A follower that kept
-    its own would hold pages rank 0 can evict. The followers replay rank 0's next moves after they give theirs back, so
-    rank 0 does it before those moves too."""
-    w, log = _rank(monkeypatch, tp_rank=tp_rank, inbox=[])
-    engine = SimpleNamespace(
-        owes_moves=lambda: False, frees_at_commit=lambda node: False,
-        release_cached_prefix=lambda node_batch: log.append(("leases", node_batch.request_ids)),
-    )
-    w.engine_manager.get_engine = lambda node: engine
-    w.lockstep._parallel_nodes = frozenset({NODE})
-    w.lockstep._led = frozenset({NODE} if tp_rank == 0 else ())
-    w.pipeline._apply_removes = lambda in_flight: log.append(("removals",))
-    scheduled, executing = _batch(0, STEP_N)
-    executing.admit_error = RuntimeError("out of pages")
-    w.pipeline.pending = SimpleNamespace(
-        node_name=NODE, graph_walk=WALK, batch=scheduled, node_batch=executing, tp_seq=0,
-    )
-
-    w.pipeline._deferred_teardown(PhaseLaps())
-
-    assert log == [("leases", STEP_N), ("removals",)]
-
-
 def test_the_admit_fence_waits_out_a_slow_admit(monkeypatch):
     """The fence waits past any number of warning intervals; it never gives up.
     A lone-rank step (``tp_seq=-1``) is the case that used to."""
@@ -523,3 +499,51 @@ def test_a_teardown_waits_for_a_commit_that_frees_pages(monkeypatch, tp_rank):
     _run(w)
 
     assert log.index(("commit", 0)) < log.index(("teardown", "idle")), "the teardown jumped N's commit"
+
+
+def test_rank_0_orders_its_host_copies_between_a_commit_and_the_next_step(monkeypatch):
+    """Rank 0 journals them for the followers, which replay the journal once they have committed the same step and
+    before they build the next."""
+    w, log = _rank(monkeypatch, tp_rank=0, inbox=[], frees_at_commit=True)
+    w.lockstep._led = frozenset({NODE})
+    gpu, build = w.executor._body, w.speculator.build
+
+    def _gpu(batch, node_batch, plan_future=None):
+        outputs = gpu(batch, node_batch, plan_future)
+        log.append(("commit", batch.tp_seq))
+        node_batch.commit_done.set()
+        return outputs
+
+    def _build(pending):
+        log.append(("next step",))
+        return build(pending)
+
+    w.executor._body, w.speculator.build = _gpu, _build
+    _run(w)
+
+    committed = log.index(("commit", 0))
+    assert log[committed:committed + 3] == [("commit", 0), ("host copies",), ("next step",)]
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1], ids=["rank_0", "follower"])
+def test_every_rank_gives_back_a_refused_steps_leases_before_it_moves_a_page(monkeypatch, tp_rank):
+    """Rank 0 measures the rows again for the retry, and gives back the lease of one it leaves out. A follower that kept
+    its own would hold pages rank 0 can evict. The followers replay rank 0's next moves after they give theirs back, so
+    rank 0 does it before those moves too."""
+    w, log = _rank(monkeypatch, tp_rank=tp_rank, inbox=[])
+    engine = w.engine_manager.get_engine(NODE)
+    engine.release_cached_prefix = lambda node_batch: log.append(("leases", node_batch.request_ids))
+    w.engine_manager.get_engine = lambda node: engine
+    w.lockstep._parallel_nodes = frozenset({NODE})
+    w.lockstep._led = frozenset({NODE} if tp_rank == 0 else ())
+    w.pipeline._apply_removes = lambda in_flight: log.append(("removals",))
+    scheduled, executing = _batch(0, STEP_N)
+    executing.admit_error = RuntimeError("out of pages")
+    w.pipeline.pending = SimpleNamespace(
+        node_name=NODE, graph_walk=WALK, batch=scheduled, node_batch=executing, tp_seq=0,
+    )
+
+    w.pipeline._deferred_teardown(PhaseLaps())
+
+    moves = [("removals",), ("host copies",)] if tp_rank == 0 else [("removals",)]
+    assert log == [("leases", STEP_N), *moves]
