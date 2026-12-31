@@ -8,8 +8,8 @@ falls out of ``ready_for_streaming`` after the first chunk and the loop stalls
 generic ``Loop._advance_one_iter`` → ``LoopStateRegistry.reset_for_iter`` →
 ``_reseed_streaming_ready`` path, independent of any model.
 
-Covers the registry level across a loop iteration, which ``test_ready_signals``
-(``ReadySignals`` on its own) does not reach.
+Covers the registry level across a loop iteration, which the standalone
+``ReadySignals`` tests in ``test/rust/test_runtime_parity.py`` do not reach.
 """
 from mstar.graph.base import GraphEdge, GraphNode, Loop
 from mstar.graph.graph_io import WorkerGraphIO

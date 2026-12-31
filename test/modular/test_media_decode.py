@@ -452,8 +452,10 @@ def _m4a(path, rate=16000, seconds=1.5) -> str:
     return path
 
 
-def _video_only_ffmpeg(monkeypatch):
-    """torchcodec imports and decodes video, while its FFmpeg lacks audio decoders."""
+def _video_only_ffmpeg(monkeypatch, *, force_audio: bool = False):
+    """torchcodec imports and decodes video, while its FFmpeg lacks audio decoders.
+    With ``force_audio=True``, ``_decoders()`` keeps ``_TorchcodecAudio`` selected
+    so callers must avoid torchcodec on their own (e.g. via libsndfile)."""
     calls = []
 
     class AudioDecoder:
@@ -469,6 +471,8 @@ def _video_only_ffmpeg(monkeypatch):
     tc.ffmpeg_major_version = 7
     monkeypatch.setitem(sys.modules, "torchcodec", tc)
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", fake)
+    if force_audio:
+        monkeypatch.setattr(media_io, "_torchcodec_audio_unusable", lambda: None)
     media_io._decoders.cache_clear()
     return calls
 
@@ -495,6 +499,81 @@ def test_video_only_ffmpeg_routes_audio_loaders_to_fallback(monkeypatch, tmp_pat
 
     api_media._check_ref_audio_media(path)
     assert calls == []
+
+
+def _tone(rate, seconds=0.5, channels=1):
+    t = np.arange(int(rate * seconds)) / rate
+    mono = (0.5 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    return np.stack([mono] * channels, axis=1)
+
+
+@pytest.mark.parametrize(
+    ("ext", "subtype"), [("wav", "PCM_16"), ("flac", "PCM_16"), ("ogg", "VORBIS"), ("mp3", "MPEG_LAYER_III")],
+)
+@pytest.mark.parametrize(("rate", "channels"), [(16_000, 1), (24_000, 2)])
+def test_common_containers_decode_without_ffmpeg(tmp_path, monkeypatch, ext, subtype, rate, channels):
+    from mstar.model.base import Model
+
+    sf = pytest.importorskip("soundfile")
+    if subtype not in sf.available_subtypes(ext.upper() if ext != "mp3" else "MP3"):
+        pytest.skip(f"this libsndfile cannot write {subtype}")
+    calls = _video_only_ffmpeg(monkeypatch, force_audio=True)
+    path = tmp_path / f"clip.{ext}"
+    sf.write(path, _tone(rate, channels=channels), rate, subtype=subtype)
+    base = types.SimpleNamespace(AUDIO_INPUT_RATE=Model.AUDIO_INPUT_RATE, MAX_AUDIO_SECONDS=Model.MAX_AUDIO_SECONDS)
+
+    out = Model.load_audio(base, str(path), "cpu")
+
+    assert calls == []
+    assert out.metadata == {"sample_rate": 16_000, "num_channels": 1}
+    assert out.data.dtype == torch.float32 and out.data.dim() == 1
+    assert abs(out.data.numel() - 8_000) <= 1_200  # MP3 adds encoder delay and padding
+    assert 0.4 < out.data.abs().max().item() < 0.6
+
+
+def test_16k_wav_samples_are_exact_and_other_containers_reach_torchcodec(tmp_path, monkeypatch):
+    from mstar.model.base import Model
+
+    sf = pytest.importorskip("soundfile")
+    calls = _video_only_ffmpeg(monkeypatch, force_audio=True)
+    base = types.SimpleNamespace(AUDIO_INPUT_RATE=Model.AUDIO_INPUT_RATE, MAX_AUDIO_SECONDS=Model.MAX_AUDIO_SECONDS)
+    wav = tmp_path / "clip.wav"
+    tone = _tone(16_000)
+    sf.write(wav, tone, 16_000, subtype="FLOAT")
+
+    out = Model.load_audio(base, str(wav), "cpu")
+    assert calls == []
+    assert torch.equal(out.data, torch.from_numpy(tone[:, 0]))
+
+    m4a = tmp_path / "clip.m4a"
+    m4a.write_bytes(b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 64)
+    with pytest.raises(ValueError, match="could not decode"):
+        Model.load_audio(base, str(m4a), "cpu")
+    assert calls == [str(m4a)]
+
+
+def test_omnivoice_reads_a_wav_reference_without_ffmpeg(tmp_path, monkeypatch):
+    """The cloning reference, end to end: the API check, then the loader at the codec rate."""
+    import base64
+
+    from mstar.api_server.openai import adapters
+    from mstar.api_server.openai.protocol import SpeechRequest
+    from mstar.model.omnivoice.omnivoice_model import OmniVoiceModel
+
+    sf = pytest.importorskip("soundfile")
+    calls = _video_only_ffmpeg(monkeypatch, force_audio=True)
+    clip = tmp_path / "ref.wav"
+    sf.write(clip, _tone(24_000, seconds=1.0), 24_000, subtype="PCM_16")
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    req = SpeechRequest(input="hi", ref_audio=base64.b64encode(clip.read_bytes()).decode(), ref_text="hi")
+    (path,) = adapters.OmniVoiceAdapter().speech_to_request(req, uploads).file_paths["audio"]
+
+    out = OmniVoiceModel("k2-fsa/OmniVoice").load_audio(path, "cpu")
+
+    assert calls == []
+    assert out.metadata == {"sample_rate": 24_000, "num_channels": 1}
+    assert out.data.numel() == 24_000
 
 
 def test_the_transcription_planner_reads_an_ffmpeg_header_without_torchcodec(tmp_path):

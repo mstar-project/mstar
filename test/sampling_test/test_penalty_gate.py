@@ -9,7 +9,8 @@ in a Triton kernel whose ``APPLY_PENALTY`` is a constexpr baked at capture
 step and does not try to. It suppresses only the off-graph mask traffic — bs x
 [vocab] staging copies, a [bs, vocab] gather, and bs copies back — which is
 inert whenever every resident ``repetition_penalty`` is 1.0. The numerics of the
-kernel itself are covered by ``cudagraph_sampler_test.py`` (GPU).
+kernel itself are covered by ``test_sampler_generation_controls.py`` and
+``test_sampler_fused_draw.py`` (GPU).
 
 Runs on CPU; ``mstar.engine.resources.sampler.utils`` imports triton at module scope, so the
 whole module skips where triton isn't installed.

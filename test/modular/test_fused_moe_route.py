@@ -11,8 +11,9 @@ import torch.nn.functional as F
 
 pytest.importorskip("triton")
 
+from mstar.model.command_a_plus.components.language_model import CommandAPlusRouter  # noqa: E402
 from mstar.model.components import moe  # noqa: E402
-from mstar.model.components.moe import ParallelSparseMoeBlock, TopKRouter  # noqa: E402
+from mstar.model.components.moe import NoAuxTcRouter, ParallelSparseMoeBlock, TopKRouter  # noqa: E402
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="runs Triton kernels")
 
@@ -33,6 +34,62 @@ def test_a_cpu_batch_takes_the_eager_router_with_the_flag_set():
     ref_weights, ref_ids = probs.topk(8, dim=-1)
     assert torch.equal(ids, ref_ids)
     assert torch.equal(weights, ref_weights / ref_weights.sum(dim=-1, keepdim=True))
+
+
+def test_only_a_flagged_topk_router_has_the_fused_route():
+    assert not TopKRouter(64, 128, 8).fused_softmax_topk
+    assert not hasattr(NoAuxTcRouter(64, 128, 8, 2.5), "fused_softmax_topk")
+    assert not hasattr(CommandAPlusRouter(64, 128, 8), "fused_softmax_topk")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
+@pytest.mark.parametrize("make", [
+    pytest.param(lambda: TopKRouter(64, 128, 8), id="topk-default"),
+    pytest.param(lambda: NoAuxTcRouter(64, 128, 8, 2.5), id="glm-noaux"),
+    pytest.param(lambda: CommandAPlusRouter(64, 128, 8), id="command-a-plus"),
+])
+def test_a_router_without_the_flag_routes_as_it_always_did(monkeypatch, device, make):
+    def refuse(*args, **kwargs):
+        raise AssertionError("a router that doesn't set the flag took a fused route")
+
+    monkeypatch.setattr(moe, "route_align", refuse, raising=False)
+    monkeypatch.setattr("mstar.utils.fused_moe.decode.router_topk", refuse, raising=False)
+    torch.manual_seed(3)
+    router = make().to(device).to(torch.bfloat16).requires_grad_(False)
+    torch.nn.init.normal_(router.weight)
+    x = torch.randn(4, 64, device=device, dtype=torch.bfloat16)
+    w1 = torch.zeros(128, 32, 64, device=device, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        weights, experts, states, alignment = moe._route(router, x, w1, None)
+        ref_weights, ref_experts, _ = router(x)
+    assert alignment is None and states is None
+    assert torch.equal(experts, ref_experts) and torch.equal(weights, ref_weights)
+
+
+@cuda
+def test_router_defaults_to_the_torch_ops():
+    torch.manual_seed(2)
+    router = TopKRouter(64, 128, 8).cuda().to(torch.bfloat16).requires_grad_(False)
+    torch.nn.init.normal_(router.weight)
+    x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+    with torch.inference_mode():
+        w, ids, _ = router(x)
+        probs = F.softmax(F.linear(x, router.weight), dim=-1, dtype=torch.float)
+        ref_w, ref_ids = torch.topk(probs, 8, dim=-1)
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(w, ref_w / ref_w.sum(dim=-1, keepdim=True), rtol=0, atol=0)
+
+
+@cuda
+def test_router_compiles_with_the_fused_topk():
+    router = TopKRouter(64, 128, 8, fused_softmax_topk=True).cuda().to(torch.bfloat16).requires_grad_(False)
+    torch.nn.init.normal_(router.weight)
+    x = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16)
+    with torch.inference_mode():
+        eager = router(x)
+        compiled = torch.compile(router, fullgraph=True)(x)
+    assert torch.equal(eager[1], compiled[1])
+    torch.testing.assert_close(eager[0], compiled[0], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["routed", "shared-expert"])

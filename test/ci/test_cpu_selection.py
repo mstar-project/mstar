@@ -213,6 +213,31 @@ RETIRED = {
     "test/modular/test_transcription_utf8.py": (
         "migrated to test/rust/test_rust_transcription_utf8.py on mstar-server"
     ),
+    "test/modular/test_combined_walk_tp_groups.py": (
+        "merged into test/modular/test_worker_layout.py"
+    ),
+    "test/modular/test_default_socket_prefix.py": (
+        "merged into test/modular/test_cli_serve.py"
+    ),
+    "test/modular/test_packed_token_layout.py": (
+        "merged into test/modular/test_packed_capture_multiplier.py"
+    ),
+    "test/modular/test_speculation_external_inputs.py": (
+        "covered by test/modular/test_graph_speculation.py and rust/src/graph/state.rs"
+    ),
+    "test/modular/test_step_context_rows.py": (
+        "merged into test/modular/test_resource_runner.py"
+    ),
+    "test/modular/test_stream_consumer_final_flag.py": (
+        "merged into test/modular/test_dropped_row_stream_stop.py"
+    ),
+    "test/modular/test_waypoint_benchmark_videos.py": (
+        "tested a private PyAV helper in benchmark/waypoint/benchmark_streaming.py; "
+        "product video encoding is covered by test/modular/test_video_encode.py"
+    ),
+    "test/modular/test_worker_message_handling.py": (
+        "covered on the real graph runtime by test/modular/test_removed_request_messages.py"
+    ),
 }
 
 
@@ -370,7 +395,6 @@ class CpuSelectionTests(unittest.TestCase):
             "test/modular/test_waypoint_components.py",
             "test/modular/test_waypoint_dit.py",
             "test/modular/test_flex_attention_resource.py",
-            "test/modular/test_waypoint_benchmark_videos.py",
         })
         self.assertEqual(
             SELECT_TESTS(EXPANDED_PATHS, excluded),

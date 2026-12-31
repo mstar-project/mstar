@@ -1815,6 +1815,47 @@ def test_a_follower_does_not_hold_a_head_back_for_rows_rank_0_has_not_sent():
     assert second is not None and list(second.request_to_worker_graph) == ["t1"]
 
 
+def test_a_chains_step_never_pops_the_tp_follow_fifo():
+    """The chain may drop rows from the batch it takes, and a popped
+    ScheduleTPNode has no re-queue path, so the chain leaves the FIFO alone
+    and FIFO order survives for ``next_batch``."""
+    from mstar.utils.ipc_format import ScheduleTPNode
+
+    sched = make_scheduler(
+        engine_manager=SimpleNamespace(get_engine=lambda name: _Engine(max_bs=8)),
+        parallel_leader_nodes=set(),
+    )
+    manager = _Manager(["r0", "r1", "r2", "r3"])
+    sched.lockstep.enqueue_follow(ScheduleTPNode(node_name=NODE, graph_walk=WALK, request_ids=["r0", "r1"]))
+    sched.lockstep.enqueue_follow(ScheduleTPNode(node_name=NODE, graph_walk=WALK, request_ids=["r2", "r3"]))
+
+    assert _chain(sched, manager, ["r9"])[1] is None
+    assert len(sched.lockstep._follow_fifo) == 2
+
+    first = _next_batch(sched, manager)
+    second = _next_batch(sched, manager)
+    assert list(first.request_to_worker_graph) == ["r0", "r1"]
+    assert list(second.request_to_worker_graph) == ["r2", "r3"]
+    assert len(sched.lockstep._follow_fifo) == 0
+
+
+def test_exclude_target_skips_the_tp_follow_head_and_leaves_it_queued():
+    from mstar.utils.ipc_format import ScheduleTPNode
+
+    sched = make_scheduler(
+        engine_manager=SimpleNamespace(get_engine=lambda name: _Engine(max_bs=8)),
+        parallel_leader_nodes=set(),
+    )
+    manager = _Manager(["r0", "r1"])
+    sched.lockstep.enqueue_follow(ScheduleTPNode(node_name=NODE, graph_walk=WALK, request_ids=["r0", "r1"]))
+
+    assert _next_batch(sched, manager, exclude_target=(NODE, WALK)) is None
+    assert len(sched.lockstep._follow_fifo) == 1
+
+    batch = _next_batch(sched, manager)
+    assert batch is not None and list(batch.request_to_worker_graph) == ["r0", "r1"]
+
+
 def test_an_input_landing_on_a_backlogged_row_does_not_ready_it_again():
     """A backlogged row's node is off its ready queue but not yet running. A
     streamed input arriving for it then re-readied it, the next scan popped it

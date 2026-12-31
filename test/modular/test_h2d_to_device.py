@@ -102,3 +102,36 @@ def test_runs_past_the_staging_buffer_grow_it(accelerator_device):
     assert store[:run].tolist() == values[:run].tolist()
     assert store[run:2 * run].tolist() == [0] * run
     assert store[2 * run:3 * run].tolist() == values[run:].tolist()
+
+
+@pytest.fixture(params=[
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")),
+])
+def stager_device(request):
+    return torch.device(request.param)
+
+
+def test_pinned_stager_pads_matching_destination_and_guards_mismatch(stager_device):
+    """``PinnedStager.copy_`` uses raw bytes only for a contiguous matching dtype;
+    other dtypes and strided destinations fall back to torch copy without overrun,
+    and oversize inputs are refused."""
+    stager = PinnedStager(torch.int64)
+
+    dst = torch.zeros(6, dtype=torch.int64, device=stager_device)
+    stager.copy_(dst, np.arange(4, dtype=np.int64), pad_value=-1)
+    assert dst.tolist() == [0, 1, 2, 3, -1, -1]
+
+    # an int64 stager's 8-byte words must convert, not overrun a 4-element int32 slice
+    narrow = torch.full((8,), 7, dtype=torch.int32, device=stager_device)
+    stager.copy_(narrow[:4], np.array([1, 2, 3, 4], dtype=np.int64))
+    assert narrow.tolist() == [1, 2, 3, 4, 7, 7, 7, 7]
+
+    strided = torch.zeros(4, 2, dtype=torch.int64, device=stager_device)
+    stager.copy_(strided[:, 0], np.arange(1, 5, dtype=np.int64))
+    assert strided.tolist() == [[1, 0], [2, 0], [3, 0], [4, 0]]
+
+    guard = torch.zeros(16, dtype=torch.int64, device=stager_device)
+    with pytest.raises(ValueError):
+        stager.copy_(guard[:4], np.arange(1, 9, dtype=np.int64))
+    assert guard.tolist() == [0] * 16

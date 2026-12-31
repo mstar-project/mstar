@@ -1342,7 +1342,7 @@ mod tests {
     /// `dec`'s external input `h` is held in the current slot and never
     /// promoted to next-iter, so a same-node speculation onto the next
     /// iteration must count it as present and hand it over with the inputs
-    /// (mirrors test_speculation_external_inputs.py).
+    /// (mirrors test_graph_speculation.py).
     #[test]
     fn a_held_external_input_satisfies_next_iter_speculation() {
         let (it, g) = decode_loop();

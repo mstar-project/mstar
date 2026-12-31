@@ -58,19 +58,29 @@ SPECIAL_TOKENS = [
     "<think>", "</think>",
 ]
 
-# What Qwen3.5's template does with content parts, and nothing else.
+# What Qwen3.5's template does with content parts (or bare strings), system-message
+# placement, and enable_thinking.
 CHAT_TEMPLATE = (
     "{%- for message in messages -%}"
+    "{%- if loop.index0 > 0 and message.role == 'system' -%}"
+    "{{ raise_exception('System message must be at the beginning.') }}"
+    "{%- endif -%}"
     "{{ '<|im_start|>' + message.role + '\n' }}"
+    "{%- if message.content is string -%}{{ message.content }}"
+    "{%- else -%}"
     "{%- for item in message.content -%}"
     "{%- if item.type == 'image' -%}{{ '<|vision_start|><|image_pad|><|vision_end|>' }}"
     "{%- elif item.type == 'video' -%}{{ '<|vision_start|><|video_pad|><|vision_end|>' }}"
     "{%- elif item.type == 'text' -%}{{ item.text }}"
     "{%- endif -%}"
     "{%- endfor -%}"
+    "{%- endif -%}"
     "{{ '<|im_end|>\n' }}"
     "{%- endfor -%}"
-    "{%- if add_generation_prompt -%}{{ '<|im_start|>assistant\n<think>\n' }}{%- endif -%}"
+    "{%- if add_generation_prompt -%}"
+    "{{ '<|im_start|>assistant\n' }}"
+    "{%- if enable_thinking is defined and enable_thinking is true -%}{{ '<think>\n' }}{%- endif -%}"
+    "{%- endif -%}"
 )
 
 # The released checkpoints' processor configs (Qwen/Qwen3.5-0.8B).
@@ -932,6 +942,78 @@ def test_the_layout_places_every_pad(model, processor):
     assert torch.equal(covered, torch.isin(ids, torch.tensor(sorted(pads))))
     merge = model.vision_config.spatial_merge_size ** 2
     assert sum(layout["tokens"]) == sum(p.shape[0] for p in out.new_input_tensors["pixel_values"]) // merge
+
+
+def test_image_prompts_and_text_only_walk(model):
+    """Text-only stays on `prefill_text`; image-only, bare-string adjacent
+    images, and RGBA inputs render as one media row with host-side grids."""
+    text_out = model.process_prompt("just text", ["text"], ["text"], tensors={})
+    assert model._prefill_step({"text_inputs": list(text_out.new_input_tensors["text_inputs"])}).walk == "prefill_text"
+
+    img_only = model.process_prompt(None, ["image"], ["text"], tensors={"image_inputs": [an_image()]})
+    assert len(img_only.metadata[MEDIA_LAYOUT]["grid"]) == 1
+    assert len(img_only.new_input_tensors["pixel_values"]) == 1
+    assert "image_grid_thw" not in img_only.new_input_tensors
+    assert len(img_only.new_input_tensors["text_inputs"]) == 1
+
+    adjacent = model.process_prompt(
+        "Compare these.", ["text", "image", "text", "image"], ["text"],
+        tensors={"image_inputs": [an_image(), an_image()]},
+    )
+    assert len(adjacent.metadata[MEDIA_LAYOUT]["offset"]) == 2
+    assert len(adjacent.new_input_tensors["text_inputs"]) == 1
+
+    rgba = torch.rand(4, 40, 56, generator=torch.Generator().manual_seed(0))
+    rgba_out = model.process_prompt("Describe.", ["image", "text"], ["text"], tensors={"image_inputs": [rgba]})
+    assert rgba_out.new_input_tensors["pixel_values"][0].shape[0] > 0
+
+
+def test_bad_image_and_prompt_inputs_are_refused(model, tmp_path):
+    from mstar.api_server.openai.adapters import flatten_messages
+
+    with pytest.raises(ValueError, match="placement mismatch"):
+        model.process_prompt(
+            "look <|image_pad|>", ["text", "image"], ["text"], tensors={"image_inputs": [an_image()]},
+        )
+    with pytest.raises(ValueError, match="layout declares"):
+        model.process_prompt(
+            "Describe these.", ["image", "image", "text"], ["text"], tensors={"image_inputs": [an_image()]},
+        )
+    with pytest.raises(ValueError, match="no text and no attachments"):
+        model.process_prompt(None, ["text"], ["text"])
+    with pytest.raises(ValueError, match="nothing to prefill"):
+        model.walk_plan("LLM", ["text"], ["text"], {}, {})
+
+    # A misplaced system message reaches the checkpoint's Jinja template and is re-raised as ValueError.
+    bad_chat = [
+        {"role": "user", "content": "My name is Ada."},
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "What is my name?"},
+    ]
+    text, _, in_mods, parts = flatten_messages(bad_chat, tmp_path)
+    with pytest.raises(ValueError, match="System message must be at the beginning"):
+        model.process_prompt(text, in_mods, ["text"], prompt_parts=parts)
+
+
+def test_a_two_turn_chat_renders_as_its_template_renders_its_messages(model, tmp_path):
+    """Each message reaches the template as its own turn, on both the synthetic
+    checkpoint and ``QWEN3_5_CKPT`` when set."""
+    from mstar.api_server.openai.adapters import flatten_messages
+
+    chat = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "My name is Ada."},
+        {"role": "assistant", "content": "Hello Ada."},
+        {"role": "user", "content": "What is my name?"},
+    ]
+    text, _, in_mods, parts = flatten_messages(chat, tmp_path)
+    [ids] = model.process_prompt(text, in_mods, ["text"], prompt_parts=parts).new_input_tensors["text_inputs"]
+    rendered = model.tokenizer.apply_chat_template(
+        chat, tokenize=False, add_generation_prompt=True, enable_thinking=True,
+    )
+    assert ids.tolist() == model.tokenizer(rendered)["input_ids"], (
+        "the chat reached the template as one user message, its turns glued together"
+    )
 
 
 # ---------------------------------------------------------------------------
