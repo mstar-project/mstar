@@ -2849,7 +2849,13 @@ class KVManager(AttentionResource):
                 self._forget_arriving(copy)
                 copy.keys, copy.states = [], {}
             # the copies that did launch still write these pages
-            event = self._cpu_pool.record()
+            try:
+                event = self._cpu_pool.record()
+            except Exception as exc:
+                raise SystemExit(
+                    f"KV {self.name}: no event could be recorded after the failed copy, so nothing can tell when its "
+                    "pages are safe to use"
+                ) from exc
         copy.event = event
 
     def _state_boundary(self, rooted: list[bytes]) -> tuple[int, dict[bytes, list[int]]]:
