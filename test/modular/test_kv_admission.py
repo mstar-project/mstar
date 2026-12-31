@@ -1641,6 +1641,28 @@ def test_a_reload_counts_the_evictable_index_pages_it_keeps_as_room():
     assert not (kv.can_reload("a") or kv.reload("a")) and kv.is_offloaded("a"), "a reload went past the room"
 
 
+def test_a_return_leaves_the_pages_it_grows_into_once_no_one_else_holds_its_prefix():
+    """"a" is allotted its return while "b" holds "a"'s first six pages, which take no room then. Once "b" ends they
+    do, and a reload that also took the page "a" grows into would leave that page promised and nowhere to come from."""
+    kv = host._manager(max_num_pages=20)
+    kv.local_loops = {"loop"}
+    host._serve(kv, "b", prompt := host.A_PROMPT + [1, 2])
+    replies = replace(kv._overrides["b"].kv_layout["main"], growth=(("loop", 1),))
+    kv.ingest_request("a", replace(kv._overrides["b"], kv_layout={"main": replies}, loop_caps={"loop": 40}))
+    host._serve(kv, "a", prompt)
+    assert kv.offload("a") > 0 and _ready(kv, "a")
+    grows = kv._allotments["a"].returning
+    _remove(kv, "b")
+    host._ingest(kv, "r1", list(range(500, 500 + (kv._room() - 6) * host.PAGE_SIZE + 1)))
+    assert grows and _ready(kv, "r1") and kv._room() == 5
+
+    assert not kv.reload("a"), "the reload took the page \"a\" grows into"
+
+    _remove(kv, "r1")
+    assert kv.reload("a") and kv._allotments["a"].remaining == grows
+    kv.assert_pages_conserved()
+
+
 def test_a_grant_that_evicts_counts_the_pages_the_host_has_no_copy_of():
     kv = host._manager(max_num_pages=8)
     host._serve(kv, "a", host.A_PROMPT + [1])

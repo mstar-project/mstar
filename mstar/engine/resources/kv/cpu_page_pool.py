@@ -235,16 +235,21 @@ class CPUPagePool:
             self._log_counts()
 
     def file_writes(
-        self, keys: list[bytes], pages: list[int], parents: list[bytes | None], cancelled: set[bytes],
+        self, keys: list[bytes], entries: list[list[int]], parents: list[bytes | None], cancelled: set[bytes],
     ) -> None:
-        """File each of ``pages`` under its key in ``keys``, except the keys in ``cancelled``, then
-        release ``pages``. Where an offload filed a key during the copy, the index keeps the offload's
-        page, and this write's page goes back to the free list."""
-        filed = 0
-        for key, page, parent in zip(keys, pages, parents, strict=True):
-            if key not in cancelled:
-                filed += self.index.insert(key, page, None if parent is None else self.index.page_for(parent))
-        self.arena.release(pages)
+        """File each of ``entries``, a KV page or a recurrent state's pages, under its key in ``keys``, except the keys
+        in ``cancelled``, then release them. Where an offload filed a key during the copy, the index keeps the
+        offload's page, and this write's page goes back to the free list."""
+        filed, released = 0, []
+        for key, (page, *rest), parent in zip(keys, entries, parents, strict=True):
+            released.append(page)
+            if key not in cancelled and self.index.insert(
+                key, page, None if parent is None else self.index.page_for(parent), rest=rest or None,
+            ):
+                filed += 1
+            else:
+                released += rest
+        self.arena.release(released)
         self.written += filed
         self.cancelled += len(cancelled)
         self._log_counts()
