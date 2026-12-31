@@ -14,7 +14,8 @@ registration per segment (``Platform.host_register``, within
 side-stream copies truly async.
 
 Capacity degrades in layers: grow by segments up to
-``MSTAR_SHM_ARENA_MAX_SEGMENTS`` (or until /dev/shm cannot back another
+``MSTAR_SHM_ARENA_MAX_SEGMENTS`` and its total byte ceiling
+``MAX_SEGMENTS x SEGMENT_MB`` (or until /dev/shm cannot back another
 segment: segments commit their pages when created); at the cap, briefly
 backpressure for consumer ACKs; then spill the tensor to the per-uuid file protocol
 (``MSTAR_SHM_ARENA_SPILL``, default on) — slower, never fails, like the old
@@ -606,9 +607,8 @@ class ArenaShmCommunicationManager(SharedMemoryCommunicationManager):
                     and total > self._shm_total * 0.8):
                 logger.warning(
                     "ARENA: this entity's segments now total %d MiB — over "
-                    "80%% of /dev/shm (%d MiB). Oversized dedicated "
-                    "segments grow past the static ceiling; other entities "
-                    "multiply this further.",
+                    "80%% of /dev/shm (%d MiB); other entities multiply this "
+                    "further.",
                     total >> 20, self._shm_total >> 20)
             logger.info(
                 "ARENA: grew to %d segments (%d MiB total, %d MiB free, "
@@ -728,7 +728,7 @@ class ArenaShmCommunicationManager(SharedMemoryCommunicationManager):
     # -- producer ---------------------------------------------------------
 
     def _reserve(self, nbytes: int) -> tuple[int, int] | None:
-        """Reserve with layered degradation. At the segment cap: wait
+        """Reserve with layered degradation. At the segment or byte cap: wait
         briefly for consumer ACKs to free space; then (default) return None
         so the caller SPILLS this tensor to the per-uuid file transport —
         slower, never fails, exactly the old manager's saturation behavior.

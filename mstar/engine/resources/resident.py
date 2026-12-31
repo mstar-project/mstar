@@ -313,8 +313,10 @@ class ResidentPlanner:
         self._buffers: dict[tuple[BucketKey, int], ResidentBuffers] = {}
         # each resource's stream on a bucket's steps, by bucket then resource key, from its capture
         self._streams: dict[BucketKey, dict[str, ResidentStream]] = {}
-        # buckets whose steps need no host plan at all
+        # buckets whose steps need no host plan at all, whichever slot they replay
         self.host_plan_free: set[BucketKey] = set()
+        # buckets one of whose captures needs a host plan, which every step of the bucket then makes (`gather`)
+        self._host_planned: set[BucketKey] = set()
         # walk -> the step its captures declare, for the load-time repeat check
         self.captured_steps: dict[str, SubmoduleStep] = {}
         # (bucket, pool) whose attention reads its pages off the tables: the
@@ -755,7 +757,12 @@ class ResidentPlanner:
             scatter_cells(self._store, step.buffers.cells)
         for resource in self._owners:
             resource.resident_gather(step)
-        if step.reads_tables and not step.host_planned:
+        # A step leases any of its bucket's slots, and each slot's capture picks its own kernels, so one that needs a
+        # host plan keeps the whole bucket on it, whichever slot is captured first.
+        if step.host_planned:
+            self._host_planned.add(step.bucket)
+            self.host_plan_free.discard(step.bucket)
+        elif step.reads_tables and step.bucket not in self._host_planned:
             self.host_plan_free.add(step.bucket)
         self.lengths_only.update((step.bucket, pool) for pool in step.lengths_only)
 

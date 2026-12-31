@@ -721,20 +721,26 @@ impl Drop for DeferredCleanup {
 /// Delete a request's persisted media 60 s after translation, matching
 /// mstar's deferred upload cleanup. Only files under `upload_dir` are deleted.
 fn schedule_upload_cleanup(upload_dir: &std::path::Path, args: &SubmitArgs) {
-    let files: Vec<PathBuf> = args
-        .file_paths
+    schedule_file_cleanup(upload_dir, &args.file_paths);
+}
+
+fn schedule_file_cleanup(upload_dir: &std::path::Path, file_paths: &BTreeMap<String, Vec<String>>) {
+    let files: Vec<String> = file_paths
         .values()
         .flatten()
-        .map(PathBuf::from)
-        .filter(|p| p.starts_with(upload_dir))
+        .filter(|p| std::path::Path::new(p).starts_with(upload_dir))
+        .cloned()
         .collect();
     if files.is_empty() {
         return;
     }
+    for path in &files {
+        transcription::track_local_upload(path);
+    }
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        for f in files {
-            let _ = std::fs::remove_file(f);
+        for path in files {
+            transcription::remove_local_upload(&path);
         }
     });
 }
@@ -1165,6 +1171,35 @@ struct SpeechErrorBody<'a> {
     code: u16,
 }
 
+/// Error message when a speech piece completes without emitting any PCM bytes.
+const NO_AUDIO_ERROR: &str = "model produced no audio";
+
+/// Request id for speech piece `index` of `n`: the base id for a single piece,
+/// or `<id>-<index>` for multi-piece sentence chunking.
+fn speech_piece_id(request_id: &str, n: usize, index: usize) -> String {
+    if n == 1 { request_id.to_string() } else { format!("{request_id}-{index}") }
+}
+
+/// Advance a speech piece's result stream to its first non-empty audio chunk so
+/// an early backend error or an empty reply fails before HTTP 200 is sent (or,
+/// on a later chunked piece, ends the stream with a failure).
+async fn open_speech_stream(
+    mut base: OutStream,
+    piece_id: &str,
+) -> Result<(Vec<u8>, OutStream), (u16, String)> {
+    while let Some(item) = base.next().await {
+        match item {
+            Out::Chunk(c) if c.modality == "audio" && !c.data.is_empty() => {
+                return Ok((c.data, base));
+            }
+            Out::Chunk(_) => {}
+            Out::Error { status, message, .. } => return Err((status, message)),
+        }
+    }
+    eprintln!("mstar-server: speech piece {piece_id} produced no audio");
+    Err((500, NO_AUDIO_ERROR.to_string()))
+}
+
 async fn audio_speech(
     State(st): State<AppState>,
     payload: Result<Json<SpeechRequest>, JsonRejection>,
@@ -1232,14 +1267,16 @@ async fn audio_speech(
         return r;
     }
     let n = pieces.len();
-    let submit = piece_submitter(st.clone(), args, pieces, rid("speech"), stream, uploads);
+    let request_id = rid("speech");
+    let submit = piece_submitter(st.clone(), args, pieces, request_id.clone(), stream, uploads);
     // Pieces in flight ahead of the one being read; dropping one unread aborts it.
     let mut pending: std::collections::VecDeque<OutStream> =
         (0..chunking.lookahead.clamp(1, n)).map(&*submit).collect();
     let mut submitted = pending.len();
 
     if stream {
-        let first = match open_stream(pending.pop_front().unwrap()).await {
+        let first_id = speech_piece_id(&request_id, n, 0);
+        let (first_audio, first) = match open_speech_stream(pending.pop_front().unwrap(), &first_id).await {
             Ok(first) => first,
             Err((status, message)) => return error(status, &message, error_type(status)),
         };
@@ -1251,25 +1288,42 @@ async fn audio_speech(
         // Open-ended WAV (a streaming header, then PCM16 frames), or bare PCM,
         // the pieces' audio in order, and whatever ended it.
         let playing = futures::stream::unfold(
-            Some((first, pending, submitted)),
+            Some((first, 0usize, pending, submitted)),
             move |state| {
                 let submit = submit.clone();
+                let request_id = request_id.clone();
                 async move {
-                    let (mut cur, mut pending, mut submitted) = state?;
+                    let (mut cur, piece_idx, mut pending, mut submitted) = state?;
                     loop {
                         match cur.next().await {
                             Some(Out::Chunk(c)) if c.modality == "audio" && !c.data.is_empty() => {
-                                return Some((SpeechOut::Audio(c.data), Some((cur, pending, submitted))));
+                                return Some((
+                                    SpeechOut::Audio(c.data),
+                                    Some((cur, piece_idx, pending, submitted)),
+                                ));
                             }
                             Some(Out::Chunk(_)) => {}
                             Some(Out::Error { status, message, .. }) => {
                                 return Some((SpeechOut::Failure { status, message }, None));
                             }
                             None => {
-                                cur = pending.pop_front()?;
+                                let next = pending.pop_front()?;
                                 if submitted < n {
                                     pending.push_back(submit(submitted));
                                     submitted += 1;
+                                }
+                                let next_idx = piece_idx + 1;
+                                let piece_id = speech_piece_id(&request_id, n, next_idx);
+                                match open_speech_stream(next, &piece_id).await {
+                                    Ok((audio, rest)) => {
+                                        return Some((
+                                            SpeechOut::Audio(audio),
+                                            Some((rest, next_idx, pending, submitted)),
+                                        ));
+                                    }
+                                    Err((status, message)) => {
+                                        return Some((SpeechOut::Failure { status, message }, None));
+                                    }
                                 }
                             }
                         }
@@ -1279,8 +1333,11 @@ async fn audio_speech(
         );
         // `_stream_pcm` yields the streaming WAV header as a piece of its own,
         // so the SSE wrapper around it carries the header as the first delta.
-        let header = (fmt == "wav").then(|| SpeechOut::Audio(media::wav_stream_header(st.sample_rate, 1)));
-        let body = futures::stream::iter(header).chain(playing);
+        let head = (fmt == "wav")
+            .then(|| SpeechOut::Audio(media::wav_stream_header(st.sample_rate, 1)))
+            .into_iter()
+            .chain(std::iter::once(SpeechOut::Audio(first_audio)));
+        let body = futures::stream::iter(head).chain(playing);
         if as_sse {
             let events = speech_sse_events(body).map(|e| Ok::<Bytes, std::io::Error>(Bytes::from(e)));
             return Response::builder()
@@ -1305,7 +1362,7 @@ async fn audio_speech(
     }
 
     let mut pcm: Vec<u8> = Vec::new();
-    for _ in 0..n {
+    for piece_idx in 0..n {
         if submitted < n {
             pending.push_back(submit(submitted));
             submitted += 1;
@@ -1314,10 +1371,16 @@ async fn audio_speech(
             Ok(chunks) => chunks,
             Err((status, msg)) => return error(status, &msg, error_type(status)),
         };
+        let before = pcm.len();
         for c in &chunks {
             if c.modality == "audio" {
                 pcm.extend_from_slice(&c.data);
             }
+        }
+        if pcm.len() == before {
+            let piece_id = speech_piece_id(&request_id, n, piece_idx);
+            eprintln!("mstar-server: speech piece {piece_id} produced no audio");
+            return error(500, NO_AUDIO_ERROR, "server_error");
         }
     }
     let sample_rate = st.sample_rate;
@@ -1349,7 +1412,7 @@ fn piece_submitter(
             model_kwargs: speech_chunking::chunk_kwargs(&args.model_kwargs, i),
             ..args.clone()
         };
-        let id = if pieces.len() == 1 { request_id.clone() } else { format!("{request_id}-{i}") };
+        let id = speech_piece_id(&request_id, pieces.len(), i);
         result_stream(&st, &piece, &id, stream)
     })
 }
@@ -2138,8 +2201,12 @@ fn ndjson_line(c: &ResultChunk) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    // Shutdown drains the process-wide set, including other tests' pending timers.
+    pub(crate) static UPLOAD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test(start_paused = true)]
     async fn a_speech_clip_is_removed_once_the_last_piece_is_done_with_it() {
+        let _guard = UPLOAD_TEST_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("mstar_cleanup_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("ref.wav");
@@ -2291,7 +2358,8 @@ mod tests {
     }
 
     fn socket_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mstar-metrics-{}", Uuid::new_v4().simple()));
+        let id = Uuid::new_v4().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("ms-{}", &id[..8]));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -2963,6 +3031,596 @@ mod tests {
     #[test]
     fn sse_closes_an_empty_stream_with_done() {
         assert_eq!(sse_events(vec![]), vec!["data: {\"type\":\"speech.audio.done\"}\n\n".to_string()]);
+    }
+
+    #[derive(Clone)]
+    enum ScriptItem {
+        Chunk(&'static str, &'static [u8]),
+        Error(u16, &'static str),
+        Done,
+    }
+
+    type SpeechScript = Box<dyn Fn(&str) -> Vec<ScriptItem> + Send>;
+
+    /// Reusable fake bridge backend + live `Bridge` for `/v1/audio/speech`
+    /// tests. Scripts each piece by its `rid`, supports `ping`/`pong` as a
+    /// FIFO fence before asserting no aborts, and cleans up sockets/threads on
+    /// drop.
+    struct SpeechHarness {
+        dir: PathBuf,
+        bridge: Option<Arc<Bridge>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        script: Arc<std::sync::Mutex<SpeechScript>>,
+        submitted: Arc<std::sync::Mutex<Vec<String>>>,
+        aborted: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl SpeechHarness {
+        fn start<F>(initial: F) -> Self
+        where
+            F: Fn(&str) -> Vec<ScriptItem> + Send + 'static,
+        {
+            #[derive(serde::Serialize)]
+            struct ChunkMsg<'a> {
+                t: &'static str,
+                rid: &'a str,
+                sub: u64,
+                modality: &'a str,
+                #[serde(with = "serde_bytes")]
+                data: &'a [u8],
+                metadata: Value,
+            }
+            #[derive(serde::Serialize)]
+            struct SimpleMsg<'a> {
+                t: &'static str,
+                rid: &'a str,
+                sub: u64,
+            }
+            let dir = socket_dir();
+            let peer = RawZmqCommunicator::bind("bridge", &dir).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            let script: Arc<std::sync::Mutex<SpeechScript>> =
+                Arc::new(std::sync::Mutex::new(Box::new(initial)));
+            let script_r = script.clone();
+            let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sub_log = submitted.clone();
+            let aborted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let abort_log = aborted.clone();
+            let thread = std::thread::spawn(move || {
+                while !stopping.load(Ordering::Relaxed) {
+                    let Some(frame) = peer.recv_timeout(std::time::Duration::from_millis(10)) else {
+                        continue;
+                    };
+                    let msg: Value = rmp_serde::from_slice(&frame).unwrap();
+                    match msg["t"].as_str() {
+                        Some("submit") => {
+                            let rid = msg["rid"].as_str().unwrap().to_string();
+                            let sub = msg["sub"].as_u64().unwrap();
+                            sub_log.lock().unwrap().push(rid.clone());
+                            let items = (script_r.lock().unwrap())(&rid);
+                            for item in items {
+                                match item {
+                                    ScriptItem::Chunk(modality, data) => {
+                                        let m = ChunkMsg {
+                                            t: "chunk",
+                                            rid: &rid,
+                                            sub,
+                                            modality,
+                                            data,
+                                            metadata: Value::Null,
+                                        };
+                                        peer.send("frontend", &rmp_serde::to_vec_named(&m).unwrap()).unwrap();
+                                    }
+                                    ScriptItem::Error(status, message) => {
+                                        let m = ChunkMsg {
+                                            t: "chunk",
+                                            rid: &rid,
+                                            sub,
+                                            modality: "error",
+                                            data: message.as_bytes(),
+                                            metadata: json!({"status": status}),
+                                        };
+                                        peer.send("frontend", &rmp_serde::to_vec_named(&m).unwrap()).unwrap();
+                                    }
+                                    ScriptItem::Done => {
+                                        let m = SimpleMsg { t: "done", rid: &rid, sub };
+                                        peer.send("frontend", &rmp_serde::to_vec_named(&m).unwrap()).unwrap();
+                                    }
+                                }
+                            }
+                        }
+                        Some("abort") => {
+                            if let Some(rid) = msg["rid"].as_str() {
+                                abort_log.lock().unwrap().push(rid.to_string());
+                            }
+                        }
+                        Some("ping") => {
+                            let m = SimpleMsg {
+                                t: "pong",
+                                rid: msg["rid"].as_str().unwrap_or(""),
+                                sub: msg["sub"].as_u64().unwrap(),
+                            };
+                            peer.send("frontend", &rmp_serde::to_vec_named(&m).unwrap()).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let bridge = Arc::new(Bridge::new(dir.to_str().unwrap()).unwrap());
+            Self { dir, bridge: Some(bridge), stop, thread: Some(thread), script, submitted, aborted }
+        }
+
+        fn state(&self, adapter: &str) -> AppState {
+            AppState {
+                python_adapter: adapter.into(),
+                ..state(self.bridge.clone())
+            }
+        }
+
+        fn set_script<F>(&self, next: F)
+        where
+            F: Fn(&str) -> Vec<ScriptItem> + Send + 'static,
+        {
+            *self.script.lock().unwrap() = Box::new(next);
+            self.submitted.lock().unwrap().clear();
+            self.aborted.lock().unwrap().clear();
+        }
+
+        async fn sync_bridge(&self) {
+            assert!(
+                self.bridge.as_ref().unwrap().ping(std::time::Duration::from_secs(5)).await,
+                "speech test backend did not answer ping"
+            );
+        }
+
+        async fn assert_no_aborts(&self, ctx: &str) {
+            self.sync_bridge().await;
+            let got = self.aborted.lock().unwrap().clone();
+            assert!(got.is_empty(), "{ctx}: unexpected aborts: {got:?}");
+        }
+
+        async fn wait_for(log: &Arc<std::sync::Mutex<Vec<String>>>, expected: usize) -> Vec<String> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let got = log.lock().unwrap().clone();
+                if got.len() >= expected || std::time::Instant::now() >= deadline {
+                    return got;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    impl Drop for SpeechHarness {
+        fn drop(&mut self) {
+            drop(self.bridge.take());
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn speech_req(value: Value) -> Result<Json<SpeechRequest>, JsonRejection> {
+        Ok(Json(serde_json::from_value(value).unwrap()))
+    }
+
+    fn three_piece_orpheus_text() -> String {
+        (0..9)
+            .map(|i| format!("This is sentence {i}, spoken aloud at an even pace."))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn parse_sse_events(data: &[u8]) -> Vec<Value> {
+        std::str::from_utf8(data)
+            .unwrap()
+            .split("\n\n")
+            .filter(|s| !s.is_empty())
+            .map(|frame| serde_json::from_str(frame.strip_prefix("data: ").unwrap()).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn speech_empty_audio_returns_500_for_buffered_and_streaming() {
+        let empty_cases: &[(&str, Vec<ScriptItem>)] = &[
+            ("no-chunks", vec![ScriptItem::Done]),
+            ("empty-audio-chunk", vec![ScriptItem::Chunk("audio", b""), ScriptItem::Done]),
+            ("text-only", vec![ScriptItem::Chunk("text", b"hi"), ScriptItem::Done]),
+            (
+                "text-and-empty-audio",
+                vec![ScriptItem::Chunk("text", b"hi"), ScriptItem::Chunk("audio", b""), ScriptItem::Done],
+            ),
+        ];
+        let request_modes: &[(&str, Value)] = &[
+            ("buffered-wav", json!({"input": "Hi.", "response_format": "wav", "stream": false})),
+            ("buffered-pcm", json!({"input": "Hi.", "response_format": "pcm", "stream": false})),
+            ("stream-wav", json!({"input": "Hi.", "response_format": "wav", "stream": true})),
+            ("stream-pcm", json!({"input": "Hi.", "response_format": "pcm", "stream": true})),
+            ("sse-wav", json!({"input": "Hi.", "response_format": "wav", "stream_format": "sse"})),
+            ("sse-pcm", json!({"input": "Hi.", "response_format": "pcm", "stream_format": "sse"})),
+        ];
+
+        let harness = SpeechHarness::start(|_| vec![ScriptItem::Done]);
+        let st = harness.state("OrpheusAdapter");
+
+        for (case_name, script_items) in empty_cases {
+            let items = script_items.clone();
+            harness.set_script(move |_| items.clone());
+
+            for (mode_name, req_json) in request_modes {
+                let (status, ct, data) =
+                    body(audio_speech(State(st.clone()), speech_req(req_json.clone())).await).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{case_name} / {mode_name}");
+                assert_eq!(ct.as_deref(), Some("application/json"), "{case_name} / {mode_name}");
+                let err: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(
+                    err,
+                    json!({"error": {"message": NO_AUDIO_ERROR, "type": "server_error", "code": 500}}),
+                    "{case_name} / {mode_name}",
+                );
+            }
+            harness.assert_no_aborts(case_name).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_valid_audio_backend_errors_and_timeouts_are_preserved() {
+        let harness = SpeechHarness::start(|_| {
+            vec![
+                ScriptItem::Chunk("text", b"ignored"),
+                ScriptItem::Chunk("audio", b""),
+                ScriptItem::Chunk("audio", b"\x01\x02\x03\x04"),
+                ScriptItem::Chunk("audio", b""),
+                ScriptItem::Chunk("audio", b"\x05\x06"),
+                ScriptItem::Chunk("audio", b""),
+                ScriptItem::Done,
+            ]
+        });
+
+        // 1) Leading, interleaved, and genuinely trailing empty audio + text chunks succeed.
+        let omni = harness.state("Qwen3OmniAdapter");
+        let (status, ct, data) = body(
+            audio_speech(State(omni.clone()), speech_req(json!({"input": "Hi.", "response_format": "pcm"}))).await,
+        )
+        .await;
+        assert_eq!(
+            (status, ct.as_deref(), data.as_slice()),
+            (StatusCode::OK, Some("audio/pcm"), &b"\x01\x02\x03\x04\x05\x06"[..])
+        );
+
+        let resp = audio_speech(
+            State(omni),
+            speech_req(json!({"input": "Hi.", "response_format": "wav", "stream": true})),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let chunks: Vec<Bytes> = resp.into_body().into_data_stream().map(|r| r.unwrap()).collect().await;
+        assert_eq!(
+            chunks,
+            vec![
+                Bytes::from(media::wav_stream_header(24000, 1)),
+                Bytes::from_static(b"\x01\x02\x03\x04"),
+                Bytes::from_static(b"\x05\x06"),
+            ]
+        );
+        harness.assert_no_aborts("valid-audio").await;
+
+        // 2) Backend 400 and 500 errors after ignored text/empty audio keep their status and message.
+        let orpheus = harness.state("OrpheusAdapter");
+        for (code, expected_status, expected_type, msg) in [
+            (400u16, StatusCode::BAD_REQUEST, "invalid_request_error", "bad voice"),
+            (500u16, StatusCode::INTERNAL_SERVER_ERROR, "server_error", "worker boom"),
+        ] {
+            harness.set_script(move |_| {
+                vec![
+                    ScriptItem::Chunk("text", b"ignored"),
+                    ScriptItem::Chunk("audio", b""),
+                    ScriptItem::Error(code, msg),
+                ]
+            });
+            for req_json in [
+                json!({"input": "Hi.", "stream": false}),
+                json!({"input": "Hi.", "stream": true}),
+                json!({"input": "Hi.", "stream_format": "sse"}),
+            ] {
+                let (status, _, data) =
+                    body(audio_speech(State(orpheus.clone()), speech_req(req_json.clone())).await).await;
+                assert_eq!(status, expected_status, "{code} / {req_json}");
+                let err: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(
+                    err,
+                    json!({"error": {"message": msg, "type": expected_type, "code": code}})
+                );
+            }
+            harness.assert_no_aborts(msg).await;
+        }
+
+        // 3) Timeout before first non-empty audio chunk returns "Request timed out" and aborts.
+        let mut short_timeout = harness.state("OrpheusAdapter");
+        short_timeout.request_timeout = std::time::Duration::from_millis(300);
+        harness.set_script(|_| vec![ScriptItem::Chunk("audio", b"")]);
+        for req_json in [
+            json!({"input": "Hi.", "stream": false}),
+            json!({"input": "Hi.", "stream": true}),
+            json!({"input": "Hi.", "stream_format": "sse"}),
+        ] {
+            harness.submitted.lock().unwrap().clear();
+            harness.aborted.lock().unwrap().clear();
+            let (status, _, data) =
+                body(audio_speech(State(short_timeout.clone()), speech_req(req_json.clone())).await).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "timeout / {req_json}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&data).unwrap(),
+                json!({"error": {"message": "Request timed out", "type": "server_error", "code": 500}}),
+                "timeout / {req_json}"
+            );
+            let submitted = SpeechHarness::wait_for(&harness.submitted, 1).await;
+            let aborted = SpeechHarness::wait_for(&harness.aborted, 1).await;
+            assert_eq!(aborted, submitted, "timeout / {req_json}");
+        }
+
+        // 4) Timeout on a later piece after streaming begins yields SSE timeout error + abort.
+        let long = three_piece_orpheus_text();
+        harness.set_script(|rid| {
+            if rid.ends_with("-0") {
+                vec![ScriptItem::Chunk("audio", b"\x11\x22"), ScriptItem::Done]
+            } else {
+                vec![ScriptItem::Chunk("audio", b"")] // piece 1 stalls and times out
+            }
+        });
+        let (status, ct, data) = body(
+            audio_speech(
+                State(short_timeout),
+                speech_req(json!({"input": long, "response_format": "pcm", "stream_format": "sse"})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ct.as_deref(), Some("text/event-stream; charset=utf-8"));
+        assert_eq!(
+            parse_sse_events(&data),
+            vec![
+                json!({"type": "speech.audio.delta", "audio": media::b64(b"\x11\x22")}),
+                json!({"type": "error", "error": {"message": "Request timed out", "type": "server_error", "code": 500}}),
+            ]
+        );
+        let aborted = SpeechHarness::wait_for(&harness.aborted, 2).await;
+        assert!(aborted.iter().any(|r| r.ends_with("-1")), "stalled piece 1 not aborted: {aborted:?}");
+        assert!(aborted.iter().any(|r| r.ends_with("-2")), "lookahead piece 2 not aborted: {aborted:?}");
+    }
+
+    #[tokio::test]
+    async fn speech_multi_piece_valid_and_empty_piece_paths() {
+        let long = three_piece_orpheus_text();
+        let chunking = adapters::from_python("OrpheusAdapter").unwrap().speech_chunking();
+        assert_eq!(speech_chunking::plan_chunks(None, &chunking, &long).unwrap().len(), 3);
+
+        let harness = SpeechHarness::start(|rid| {
+            let bytes: &'static [u8] = if rid.ends_with("-0") {
+                b"\x01\x02"
+            } else if rid.ends_with("-1") {
+                b"\x03\x04"
+            } else {
+                b"\x05\x06"
+            };
+            vec![
+                ScriptItem::Chunk("audio", b""),
+                ScriptItem::Chunk("audio", bytes),
+                ScriptItem::Chunk("audio", b""),
+                ScriptItem::Done,
+            ]
+        });
+        let st = harness.state("OrpheusAdapter");
+
+        // 0) Valid multi-piece across all 3 pieces (buffered, raw wav stream, sse stream).
+        let (status, _, data) = body(
+            audio_speech(State(st.clone()), speech_req(json!({"input": long, "response_format": "pcm"}))).await,
+        )
+        .await;
+        assert_eq!((status, data.as_slice()), (StatusCode::OK, &b"\x01\x02\x03\x04\x05\x06"[..]));
+        let resp = audio_speech(
+            State(st.clone()),
+            speech_req(json!({"input": long, "response_format": "wav", "stream": true})),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let chunks: Vec<Bytes> = resp.into_body().into_data_stream().map(|r| r.unwrap()).collect().await;
+        assert_eq!(
+            chunks,
+            vec![
+                Bytes::from(media::wav_stream_header(24000, 1)),
+                Bytes::from_static(b"\x01\x02"),
+                Bytes::from_static(b"\x03\x04"),
+                Bytes::from_static(b"\x05\x06"),
+            ]
+        );
+        let (status, _, data) = body(
+            audio_speech(
+                State(st.clone()),
+                speech_req(json!({"input": long, "response_format": "pcm", "stream_format": "sse"})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            parse_sse_events(&data),
+            vec![
+                json!({"type": "speech.audio.delta", "audio": media::b64(b"\x01\x02")}),
+                json!({"type": "speech.audio.delta", "audio": media::b64(b"\x03\x04")}),
+                json!({"type": "speech.audio.delta", "audio": media::b64(b"\x05\x06")}),
+                json!({"type": "speech.audio.done"}),
+            ]
+        );
+        harness.assert_no_aborts("valid-multi-piece").await;
+
+        // 1) Streaming with empty piece 0 -> HTTP 500 before 200, aborts lookahead piece 1, never submits piece 2.
+        harness.set_script(|rid| {
+            if rid.ends_with("-0") {
+                vec![ScriptItem::Chunk("audio", b""), ScriptItem::Done]
+            } else {
+                vec![] // piece 1 still running
+            }
+        });
+        let (status, _, data) = body(
+            audio_speech(State(st.clone()), speech_req(json!({"input": long, "stream": true}))).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"error": {"message": NO_AUDIO_ERROR, "type": "server_error", "code": 500}})
+        );
+        let aborted = SpeechHarness::wait_for(&harness.aborted, 1).await;
+        assert!(aborted.iter().any(|r| r.ends_with("-1")), "lookahead piece 1 not aborted: {aborted:?}");
+        assert!(!harness.submitted.lock().unwrap().iter().any(|r| r.ends_with("-2")));
+
+        // 2) Buffered with empty piece 0 -> HTTP 500, aborts both lookahead pieces 1 and 2.
+        harness.set_script(|rid| {
+            if rid.ends_with("-0") {
+                vec![ScriptItem::Chunk("audio", b""), ScriptItem::Done]
+            } else {
+                vec![] // pieces 1 and 2 still running
+            }
+        });
+        let (status, _, data) = body(
+            audio_speech(State(st.clone()), speech_req(json!({"input": long, "stream": false}))).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"error": {"message": NO_AUDIO_ERROR, "type": "server_error", "code": 500}})
+        );
+        let aborted = SpeechHarness::wait_for(&harness.aborted, 2).await;
+        assert!(aborted.iter().any(|r| r.ends_with("-1")), "lookahead piece 1 not aborted: {aborted:?}");
+        assert!(aborted.iter().any(|r| r.ends_with("-2")), "lookahead piece 2 not aborted: {aborted:?}");
+
+        // 3) Buffered: piece 0 has audio, piece 1 is empty, piece 2 stays open -> 500 + piece 2 aborted.
+        harness.set_script(|rid| {
+            if rid.ends_with("-0") {
+                vec![ScriptItem::Chunk("audio", b"\x11\x22"), ScriptItem::Done]
+            } else if rid.ends_with("-1") {
+                vec![ScriptItem::Chunk("audio", b""), ScriptItem::Done]
+            } else {
+                vec![] // piece 2 still running
+            }
+        });
+        let (status, _, data) = body(
+            audio_speech(State(st.clone()), speech_req(json!({"input": long, "stream": false}))).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"error": {"message": NO_AUDIO_ERROR, "type": "server_error", "code": 500}})
+        );
+        let aborted = SpeechHarness::wait_for(&harness.aborted, 1).await;
+        assert!(aborted.iter().any(|r| r.ends_with("-2")), "lookahead piece 2 not aborted: {aborted:?}");
+
+        // 4) SSE stream: piece 0 plays, piece 1 is empty -> in-band error event (no done) + piece 2 aborted.
+        harness.set_script(|rid| {
+            if rid.ends_with("-0") {
+                vec![ScriptItem::Chunk("audio", b"\x11\x22"), ScriptItem::Done]
+            } else if rid.ends_with("-1") {
+                vec![ScriptItem::Done]
+            } else {
+                vec![]
+            }
+        });
+        let (status, ct, data) = body(
+            audio_speech(
+                State(st.clone()),
+                speech_req(json!({"input": long, "response_format": "pcm", "stream_format": "sse"})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ct.as_deref(), Some("text/event-stream; charset=utf-8"));
+        assert_eq!(
+            parse_sse_events(&data),
+            vec![
+                json!({"type": "speech.audio.delta", "audio": media::b64(b"\x11\x22")}),
+                json!({"type": "error", "error": {"message": NO_AUDIO_ERROR, "type": "server_error", "code": 500}}),
+            ]
+        );
+        let aborted = SpeechHarness::wait_for(&harness.aborted, 1).await;
+        assert!(aborted.iter().any(|r| r.ends_with("-2")), "lookahead piece 2 not aborted: {aborted:?}");
+
+        // 5) Raw PCM stream: piece 0 plays, piece 1 is empty -> body stream errors (aborts transfer) + piece 2 aborted.
+        harness.set_script(|rid| {
+            if rid.ends_with("-0") {
+                vec![ScriptItem::Chunk("audio", b"\x11\x22"), ScriptItem::Done]
+            } else if rid.ends_with("-1") {
+                vec![ScriptItem::Chunk("audio", b""), ScriptItem::Done]
+            } else {
+                vec![]
+            }
+        });
+        let resp = audio_speech(
+            State(st),
+            speech_req(json!({"input": long, "response_format": "pcm", "stream": true})),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let items: Vec<Result<Bytes, axum::Error>> = resp.into_body().into_data_stream().collect().await;
+        assert_eq!(items.len(), 2, "expected piece 0 audio then error");
+        assert_eq!(items[0].as_ref().unwrap().as_ref(), b"\x11\x22");
+        assert!(items[1].is_err(), "raw stream must error on empty piece instead of ending cleanly");
+        let aborted = SpeechHarness::wait_for(&harness.aborted, 1).await;
+        assert!(aborted.iter().any(|r| r.ends_with("-2")), "lookahead piece 2 not aborted: {aborted:?}");
+    }
+
+    #[tokio::test]
+    async fn speech_cancellation_aborts_in_flight_pieces_before_and_after_200() {
+        let long = three_piece_orpheus_text();
+        let harness = SpeechHarness::start(|_| vec![ScriptItem::Chunk("audio", b"")]);
+        let st = harness.state("OrpheusAdapter");
+
+        // 1) Client drops while waiting in open_speech_stream before HTTP 200 (piece 0 + lookahead piece 1 abort).
+        let handle = tokio::spawn(audio_speech(
+            State(st.clone()),
+            speech_req(json!({"input": long, "stream": true})),
+        ));
+        let submitted = SpeechHarness::wait_for(&harness.submitted, 2).await;
+        assert_eq!(submitted.len(), 2);
+        handle.abort();
+        let err = handle.await.unwrap_err();
+        assert!(err.is_cancelled(), "expected pre-200 task to be cancelled, got {err}");
+        let _ = SpeechHarness::wait_for(&harness.aborted, 2).await;
+        harness.sync_bridge().await;
+        let submitted = harness.submitted.lock().unwrap().clone();
+        let aborted = harness.aborted.lock().unwrap().clone();
+        assert_eq!(aborted.len(), submitted.len(), "submitted={submitted:?} aborted={aborted:?}");
+        assert_eq!(
+            aborted.into_iter().collect::<std::collections::BTreeSet<_>>(),
+            submitted.into_iter().collect::<std::collections::BTreeSet<_>>(),
+        );
+
+        // 2) Client drops streaming response body after receiving first audio chunk.
+        harness.set_script(|_| vec![ScriptItem::Chunk("audio", b"\x01\x02")]);
+        let resp = audio_speech(
+            State(st),
+            speech_req(json!({"input": "Hi.", "response_format": "wav", "stream": true})),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+        assert_eq!(stream.next().await.unwrap().unwrap(), Bytes::from(media::wav_stream_header(24000, 1)));
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"\x01\x02");
+        let _ = SpeechHarness::wait_for(&harness.submitted, 1).await;
+        drop(stream);
+        let _ = SpeechHarness::wait_for(&harness.aborted, 1).await;
+        harness.sync_bridge().await;
+        let submitted = harness.submitted.lock().unwrap().clone();
+        let aborted = harness.aborted.lock().unwrap().clone();
+        assert_eq!(aborted, submitted);
     }
 
     /// What the Python data plane ends a `report_usage` submission with.

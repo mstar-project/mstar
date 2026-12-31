@@ -138,6 +138,21 @@ def _kv_scatter_kernel(
     tl.store(v_cache_ptr + dst, v.to(v_cache_ptr.dtype.element_ty), mask=mask)
 
 
+# one compiled kernel for every first slot, so `KVManager.clear_grants` compiles it before a request is served
+@triton.jit(do_not_specialize=["first_slot"])
+def _kv_clear_kernel(
+    page_ptr, first_slot, stride_layer, stride_plane, stride_slot,
+    WORDS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    # one program a layer, slot and plane (keys, then values), in words of the pointer's type
+    layer = tl.program_id(0).to(tl.int64)
+    slot = (first_slot + tl.program_id(1)).to(tl.int64)
+    plane = tl.program_id(2).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    dst = layer * stride_layer + plane * stride_plane + slot * stride_slot + offs
+    tl.store(page_ptr + dst, tl.zeros([BLOCK], dtype=page_ptr.dtype.element_ty), mask=offs < WORDS)
+
+
 @torch.compiler.disable
 def _kv_scatter_mla_eager(
     cache: torch.Tensor, layer_idx: int,
@@ -528,6 +543,52 @@ class KVCache:
             self.tensor[:, dst_page, :end] = self.tensor[:, src_page, :end]
         for t in self.aux.values():
             t[:, dst_page, :end] = t[:, src_page, :end]
+
+    def clear_slots(self, page: int, start: int = 0) -> None:
+        """Zero tokens [start, page_size) of one of the first group's pages, every layer it holds (both K and V).
+        Queued on the current stream, with nothing for the host to wait on. NHD pages only."""
+        assert self.layout is KVLayout.NHD, f"clear_slots takes NHD pages, not {self.layout.value}"
+        layers = self.config.groups[0].layers
+        first = self.layer_view(layers[0])
+        # the kernel checks neither, and would zero another page's slots
+        if not 0 <= page < first.shape[0] or not 0 <= start <= self.page_slots:
+            raise ValueError(
+                f"clear_slots: page {page} from slot {start} is outside {first.shape[0]} pages of "
+                f"{self.page_slots} slots"
+            )
+        if start == self.page_slots:
+            return
+        if not self.tensor.is_cuda:
+            for layer in layers:
+                self.layer_view(layer)[page, :, start:] = 0
+            return
+        # One launch. torch's fill would make about one a layer, since a pool's offsets pass 32 bits.
+        layer_bytes = self.layer_view(layers[1]).data_ptr() - first.data_ptr() if len(layers) > 1 else 0
+        # a slot's heads are one run, and every stride is a multiple of it: 8 bytes a word where they divide it
+        words = first.view(*first.shape[:3], -1)
+        if words.shape[3] * words.element_size() % 8 == 0:
+            words = words.view(torch.int64)
+        size = words.shape[3]
+        _kv_clear_kernel[(len(layers), self.page_slots - start, 2)](
+            words[page], start, layer_bytes // words.element_size(), words.stride(1), words.stride(2),
+            WORDS=size, BLOCK=triton.next_power_of_2(size), num_warps=4,
+        )
+
+    def poison(self, pages: list[int]) -> None:
+        """Fill whole pages with bytes that read as NaN in every format, for `MSTAR_KV_POISON_FREE_PAGES`. Waits for the
+        GPU, since the pages' next writer can be on another stream."""
+        rows = torch.tensor(pages, device=self.device)
+        for layer in self.config.groups[0].layers:
+            self.layer_view(layer).flatten(1).view(torch.uint8)[rows] = 0xFF
+        if self.tensor.is_cuda:
+            torch.cuda.current_stream(self.device).synchronize()
+
+    def holds_poison(self, page: int, start: int) -> bool:
+        """Whether a token from ``start`` on in one of the first group's NHD pages is still as `poison` left it."""
+        return any(
+            (self.layer_view(layer)[page, :, start:].flatten(2).view(torch.uint8) == 0xFF).all(-1).any()
+            for layer in self.config.groups[0].layers
+        )
 
     def chunk_view(
         self, layer_idx: int, page_idx: int,

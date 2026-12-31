@@ -841,6 +841,46 @@ def _reference_generator() -> dict:
     return runpy.run_path(str(REFERENCE_GENERATOR))
 
 
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+def test_served_prompt_preserves_tool_key_order_through_checkpoints_template(model, tmp_path):
+    """The chat adapter and ``GlmPrompt`` render the same prompt as the checkpoint's own template,
+    keeping each tool's keys in the order the client sent."""
+    import types
+
+    torch = pytest.importorskip("torch")
+    from mstar.model.multimodal import GlmPrompt
+
+    tok = _reference_generator()["renderer"](model)
+    tools = [
+        {"type": "function", "function": {
+            "name": "get_weather", "description": "Weather by city", "parameters": {
+                "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["city"]}}},
+        # a client may send a tool's keys in another order, which the template keeps
+        {"type": "function", "function": {
+            "name": "search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+            "description": "Search the web"}},
+    ]
+    chat = {"model": "glm", "messages": [{"role": "system", "content": "Be brief."},
+                                         {"role": "user", "content": "Weather in Oslo?"}], "tools": tools}
+    direct = tok.apply_chat_template(chat["messages"], tools=tools, add_generation_prompt=True, tokenize=False)
+    assert '{"name": "get_weather", "description": ' in direct and '{"name": "search", "parameters": ' in direct
+
+    class _TextTokenizer:
+        chat_template = tok.chat_template
+
+        def apply_chat_template(self, messages, tools=None, add_generation_prompt=False,
+                                return_tensors=None, return_dict=None, **switches):
+            text = tok.apply_chat_template(messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                           tokenize=False, **switches)
+            return torch.tensor([list(text.encode())])
+
+    args = adapters.get_adapter(model).chat_to_request(ChatCompletionRequest(**chat), tmp_path, LIMITS)
+    glm = types.SimpleNamespace(_tokenizer_mode="hf", tokenizer=_TextTokenizer())
+    served = bytes(GlmPrompt.glm_prompt_ids(glm, args.text, args.prompt_parts, args.model_kwargs).tolist()).decode()
+    assert served == direct
+
+
 @pytest.mark.parametrize("model, thinking", [("glm52", True), ("glm52", False), ("glm5_next", True)])
 def test_a_tool_loop_through_the_checkpoints_own_template_reads_back_as_its_messages(model, thinking):
     """Each assistant turn of a tool loop as the checkpoint's own chat template writes it (vendored beside the

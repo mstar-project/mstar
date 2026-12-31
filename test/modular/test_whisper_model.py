@@ -677,6 +677,9 @@ def test_graph_walks_and_resources():
     assert kv[CROSS_KV_CACHE].config.max_num_pages == per_req_ctx * model.MAX_CONCURRENT_REQUESTS + 1
     cap = model.MAX_CONCURRENT_REQUESTS
     assert kv[KV_CACHE].config.max_num_pages == 1 + 4 * cap  # padding rows of a capture hold no pages
+    # MHA: both attentions run the CUDA-core decode kernel
+    attn = [s for s in specs if hasattr(getattr(s, "config", None), "decode_tensor_cores")]
+    assert len(attn) == 2 and not any(s.config.decode_tensor_cores for s in attn)
     assert model.get_max_output_tokens() == 444
     assert model.get_max_output_tokens(max_output_tokens=32) == 32
 
@@ -782,6 +785,7 @@ def test_route_metadata_agrees_with_the_prompt_it_was_built_beside(kwargs):
     wave = torch.randn(8_000)
     processed = model.process_prompt(None, ["audio", "text"], ["text"], {"audio_inputs": [wave]}, **kwargs)
     out = processed.new_input_tensors
+    assert out["audio_inputs"] == [], "the window shares the upload's memory"
     signals = {k: list(v) for k, v in out.items()}
     request = {**kwargs, **processed.metadata}
     plan = model.walk_plan("default", ["audio", "text"], ["text"], signals, request)

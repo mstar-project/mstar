@@ -508,6 +508,31 @@ def test_edge_system_prompt_leads_a_chat_with_no_system_message(tmp_path) -> Non
 
 
 @needs_edge
+def test_edge_two_turn_chat_renders_as_its_template_renders_its_messages(tmp_path) -> None:
+    """Each message reaches the template as its own turn, the client's system
+    message replacing ``system_prompt``."""
+    from transformers import AutoTokenizer
+
+    from mstar.api_server.openai.adapters import flatten_messages
+    from mstar.model.cosmos3.components.reasoner import render_chat
+
+    chat = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "My name is Ada."},
+        {"role": "assistant", "content": "Hello Ada."},
+        {"role": "user", "content": "What is my name?"},
+    ]
+    cfg = Cosmos3Config.from_pretrained(EDGE_DIR)
+    tok = AutoTokenizer.from_pretrained(str(EDGE_DIR))
+    *_, parts = flatten_messages(chat, tmp_path)
+    ours = render_chat(tok, parts, cfg.reasoner, enable_thinking=False, system_prompt="Drive carefully.")
+    rendered = tok.apply_chat_template(chat, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    assert tok(ours, add_special_tokens=False)["input_ids"] == tok(rendered, add_special_tokens=False)["input_ids"], (
+        "the chat reached the template as one user message, its turns glued together"
+    )
+
+
+@needs_edge
 def test_edge_reasoner_video_prompt() -> None:
     """A video attachment renders one timestamped span per sampled frame, the
     packed patches cover every frame, and the positions advance per frame."""

@@ -524,21 +524,6 @@ def _gen_band(position_ids: torch.Tensor, und_len: int) -> torch.Tensor:
     return position_ids[:, und_len:].contiguous()
 
 
-def build_t2i_static_inputs(
-    input_ids: list[int],
-    latent_shape: tuple[int, int, int, int, int],
-    config,
-    vae_scale_factor_temporal: int,
-    fps: float,
-    device,
-) -> dict[str, Any]:
-    """Image-mode convenience wrapper around :func:`build_static_inputs`."""
-    return build_static_inputs(
-        input_ids, latent_shape, config, vae_scale_factor_temporal, fps, device,
-        has_image_condition=False,
-    )
-
-
 def build_action_static_inputs(
     input_ids: list[int],
     video_latent_shape: tuple[int, int, int, int, int],

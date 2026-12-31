@@ -1,7 +1,7 @@
 """TP async scheduling — the follower-side scheduler surface.
 
-What a follower needs beyond the serial TP-follow path, pinned here against
-the same fakes ``test_tp_follow_targeted_gate.py`` uses:
+What a follower needs beyond the serial TP-follow path (whose FIFO gating is
+pinned in ``test_micro_scheduler.py``):
 
 ``Lockstep.pop_ready_rids`` — pop a named rid set for a node
 *all-or-nothing*. The follower rebuilds the leader's speculative head from the

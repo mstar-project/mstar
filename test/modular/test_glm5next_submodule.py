@@ -423,7 +423,7 @@ class TestCudaGraphs:
             configs = sub.get_accelerator_graph_configs(DEVICE)
             prefill = LinearAttnStep(segments=(Segment("r", LABEL, 128),))
             runner = AcceleratorGraphRunner.__new__(AcceleratorGraphRunner)
-            runner._capture_configs = configs
+            runner._capture_configs, runner._buckets = configs, {}
             runner._blocked_configs = frozenset(
                 i for i, config in enumerate(configs)
                 if config.capture_graph_walk == "prefill" and not h.kda.can_capture_step(prefill)

@@ -13,6 +13,7 @@ batch, whose stop check still has to read k.
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -122,3 +123,53 @@ def test_a_transition_into_the_loop_starts_at_its_first_iteration():
 
     assert spec.node_batch.per_request_info_wrapped[1].dynamic_loop_iter_counts == {LOOP: 0}
     assert spec.is_new_iter is False
+
+
+def _assemble_collapsed(ctx):
+    # Row 1 is fresh. Only row 2 was mid-prefill in N and survived into N+1.
+    batch = SimpleNamespace(request_to_worker_graph={2: 0, 3: 0}, incomplete_node_rids={2, 3})
+    target = SpeculationOutput(
+        node_name="LLM", graph_walk="decode", is_new_loop_iter=True,
+        loop_name="decode", output_signals=("text_inputs",),
+    )
+
+    return SpeculationBuilder(ctx).assemble(
+        SimpleNamespace(node_name="LLM", graph_walk="decode", partition=PARTITION, batch=batch),
+        target,
+        request_to_worker_graph={1: 0, 2: 0},
+        per_request_inputs={1: {}, 2: {}},
+        consumed_streaming_edges={},
+        continuing=[],
+        fresh_final_edges={},
+        is_same_node=True,
+        request_walks={1: "prefill_text", 2: "prefill_text"},
+    )
+
+
+def test_collapsed_step_uses_the_surviving_walks_chunk_loop():
+    ctx = _context({1: _info(1, 0), 2: _info(2, 0)})
+    target = SpeculationOutput(
+        node_name="LLM", graph_walk="prefill_text", is_new_loop_iter=True,
+        loop_name="prompt_chunk", output_signals=("new_token",),
+    )
+    ctx.graph_runtime.get_spec_target = Mock(return_value=target)
+
+    spec = _assemble_collapsed(ctx)
+
+    ctx.graph_runtime.get_spec_target.assert_called_once_with("LLM", "LLM", "prefill_text", 2)
+    assert spec.scheduled_batch.graph_walk == target.graph_walk
+    assert tuple(spec.scheduled_batch.output_signals) == target.output_signals
+    assert (spec.is_new_iter, spec.loop_name) == (target.is_new_loop_iter, target.loop_name)
+
+
+def test_a_step_left_with_only_another_walks_rows_is_that_walks_step():
+    ctx = _context({1: _info(1, 0), 2: _info(2, 0)})
+    ctx.graph_runtime.get_spec_target = Mock(return_value=None)
+    ctx.graph_runtime.get_output_signals = lambda node, walk: {("LLM", "prefill_text"): ["new_token"]}[node, walk]
+
+    spec = _assemble_collapsed(ctx)
+
+    ctx.graph_runtime.get_spec_target.assert_called_once_with("LLM", "LLM", "prefill_text", 2)
+    assert spec.scheduled_batch.graph_walk == "prefill_text"
+    assert tuple(spec.scheduled_batch.output_signals) == ("new_token",)
+    assert (spec.is_new_iter, spec.loop_name) == (False, None)

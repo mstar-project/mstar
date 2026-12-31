@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import torch
 
+from mstar.api_server import media_io
 from mstar.api_server.auth import (
     keep_api_key_from_children,
     resolve_api_key,
@@ -62,7 +63,7 @@ from mstar.observability.metrics import (
 from mstar.profile.display import pretty_print_profile
 from mstar.profile.format import OutputInfo, RequestProfile, RequestTiming
 from mstar.utils import cpus, knobs, profiler
-from mstar.utils.exitcode import describe_exitcode
+from mstar.utils.exitcode import describe_exitcode, take_worker_error
 from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
 from mstar.utils.logging_config import REQUEST_LOGGER, configure_request_log, log_off_thread, quiet_noisy_loggers
@@ -2004,6 +2005,7 @@ class APIServer:
         self._wake_message_loop()
         if hasattr(self, "_msg_thread") and self._msg_thread.is_alive():
             self._msg_thread.join(timeout=2)
+        media_io.flush_upload_cleanups()
 
 
 def _resolve_warmup_path(path: str, cache_dir: str | None = None) -> str:
@@ -2262,17 +2264,18 @@ def _stop_with(proc, bridge) -> None:
 
 
 def install_deployment_cpus(config: dict) -> None:
-    """Install the deployment's CPU plan for this process, and take the PM QoS
-    hold ``knobs: idle_hold: qos`` asks for. Run once, by the process that
-    starts the conductor (this server, or the Dynamo worker in its place),
-    before any pool thread: the pools are sized from the CPUs it leaves
-    unpinned."""
+    """Install the deployment's CPU plan for this process, take the PM QoS
+    hold ``knobs: idle_hold: qos`` asks for, and warn about a CPU governor
+    that slows idle cores. Run once, by the process that starts the conductor
+    (this server, or the Dynamo worker in its place), before any pool thread:
+    the pools are sized from the CPUs it leaves unpinned."""
     try:
         cpus.install(deployment_cpu_plan(config))
     except cpus.CpuPlanError as e:
         raise SystemExit(f"mstar: {e}") from None
     if knobs.idle_hold() == "qos":
         logger.info(cpus.hold_idle())
+    cpus.warn_if_cpu_governor_scales()
 
 
 def _ws_max_size(config: dict) -> int:
@@ -2307,6 +2310,7 @@ def _set_preprocess_threads(model, config: dict) -> None:
 
 def main(argv: list[str] | None = None):
     from mstar.utils.config_yaml import load_config
+    from mstar.utils.serve_check import check_can_serve
 
     parser = serve_args.build_parser()
     args = serve_args.parse_args(parser, argv)
@@ -2325,6 +2329,7 @@ def main(argv: list[str] | None = None):
     keep_api_key_from_children(api_key)
 
     config = load_config(args.config)
+    check_can_serve(args.config, args.host, args.port)
 
     try:
         _ws_max_size(config)  # here, not at the bind after the workers' compile
@@ -2374,6 +2379,7 @@ def main(argv: list[str] | None = None):
         from mstar.api_server.openai import realtime_vad
         realtime_vad.report_availability()   # warns now if server_vad or semantic_vad cannot run
 
+    take_worker_error(args.socket_path_prefix)  # one an earlier server left
     # Spawn conductor in a separate process
     ctx = mp.get_context("spawn")
     conductor_proc = ctx.Process(
@@ -2469,7 +2475,8 @@ def main(argv: list[str] | None = None):
     except KeyboardInterrupt:
         pass
     except DeadConductorError as e:
-        logger.error("%s", e)
+        cause = take_worker_error(args.socket_path_prefix)
+        logger.error("%s%s", e, f". {cause}" if cause else "")
         exit_code = 1
     finally:
         if rust_proc is not None:

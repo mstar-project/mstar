@@ -105,6 +105,7 @@ ONE_CLIP_MODELS = [
     ("mstar.model.chatterbox.chatterbox_model", "ChatterboxModel"),
     ("mstar.model.whisper.whisper_model", "WhisperModel"),
     ("mstar.model.higgs_audio.higgs_audio_model", "HiggsAudioModel"),
+    ("mstar.model.omnivoice.omnivoice_model", "OmniVoiceModel"),
 ]
 
 
@@ -136,6 +137,26 @@ def test_one_ordinary_clip_still_loads(tmp_path, headers, module, cls):
     with pytest.raises(_ReachedPromptError):
         _preprocess_thread(_one_clip_model(module, cls, loaded))._process_input(_audio_request(paths))
     assert loaded == paths
+
+
+@pytest.mark.parametrize("module, cls, modality", [
+    ("mstar.model.flux2_klein.flux2_klein_model", "Flux2KleinModel", "audio"),
+    ("mstar.model.flux2_klein.flux2_klein_model", "Flux2KleinModel", "video"),
+    ("mstar.model.omnivoice.omnivoice_model", "OmniVoiceModel", "image"),
+    ("mstar.model.omnivoice.omnivoice_model", "OmniVoiceModel", "video"),
+])
+def test_a_file_the_model_cannot_use_is_refused_before_it_is_decoded(monkeypatch, module, cls, modality):
+    loaded = []
+    model = _one_clip_model(module, cls, loaded)
+    monkeypatch.setattr(type(model), "config", types.SimpleNamespace(max_ref_images=4), raising=False)
+    setattr(model, f"load_{modality}", _recording_loader(loaded, 1.0))
+    wt = _preprocess_thread(model)
+    request = _audio_request(["clip"])
+    request.file_paths = {modality: ["clip"]}
+    with pytest.raises(ValueError, match=f"attaches 1 {modality} files; this model takes at most 0") as info:
+        wt._process_input(request)
+    assert loaded == []
+    assert _status(wt, info.value) == 400
 
 
 def test_audio_clips_share_the_audio_limit(tmp_path, headers, monkeypatch):
@@ -190,6 +211,31 @@ def test_probe_reads_the_header(tmp_path):
     junk = tmp_path / "junk.bin"
     junk.write_bytes(b"not audio")
     assert probe_audio_seconds(str(junk)) is None
+
+
+def test_probe_reads_an_ffmpeg_header_without_torchcodec(tmp_path, monkeypatch):
+    """Where torchcodec does not load, PyAV reads the header of a format
+    libsndfile cannot (AAC in MP4), so the clip is still charged before the
+    loader decodes it."""
+    av = pytest.importorskip("av")
+    np = pytest.importorskip("numpy")
+    from mstar.model.components import media_io
+    from mstar.model.media_limits import probe_audio_seconds
+
+    monkeypatch.setattr(
+        media_io, "_decoders", lambda: media_io._Decoders(media_io._FallbackAudio(), media_io._PyAVVideo()),
+    )
+    path = str(tmp_path / "clip.m4a")
+    with av.open(path, "w", format="mp4") as out:
+        stream = out.add_stream("aac", rate=RATE, layout="mono")
+        for start in range(0, 2 * RATE, 1024):
+            frame = av.AudioFrame.from_ndarray(np.zeros((1, 1024), dtype=np.float32), format="fltp", layout="mono")
+            frame.sample_rate, frame.pts = RATE, start
+            for packet in stream.encode(frame):
+                out.mux(packet)
+        for packet in stream.encode(None):
+            out.mux(packet)
+    assert probe_audio_seconds(path) == pytest.approx(2.0, abs=0.2)
 
 
 def _flac_without_sample_count(path, seconds, rate=RATE):
