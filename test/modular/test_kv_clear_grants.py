@@ -173,7 +173,7 @@ def test_a_replays_padding_rows_launch_nothing(monkeypatch):
         kv.commit(step, ctx)
         pads.reset(padding)
 
-    assert cleared == [(_pages(kv, "r")[1],)], "only the page r's reply grew into"
+    assert cleared == [(_pages(kv, "r")[1], 0)], "only the page r's reply grew into"
     assert not any(stream.pages() for rid in padding for stream in kv._streams[rid].values())
 
 
@@ -511,12 +511,12 @@ def _capture_decode(manager: FlashInferManager, bs=4):
 def test_a_pool_clears_from_the_first_capture_that_takes_the_kernel(monkeypatch, has_kernel, applies, kwargs, clears):
     kv = _pool(clears=False, num_qo_heads=1)
     manager = _attention(monkeypatch, kv, has_kernel, applies, **kwargs)
-    assert not kv._clears_grants, "asked before a capture found the kernel"
+    assert not kv.kv_cache.clears_ends, "asked before a capture found the kernel"
     assert (_capture_decode(manager) == "paged") is not clears
 
     kv.ingest_request("r")
     _admit(kv, "r", 3)
-    assert kv._clears_grants is clears
+    assert kv.kv_cache.clears_ends is clears
     assert (_past(kv, "r") == 0).all() == clears
 
 
@@ -526,7 +526,7 @@ def test_an_attention_over_a_later_group_cant_take_the_kernel(monkeypatch):
     manager._group_idx = 1
     with pytest.raises(AssertionError, match="first group"):
         _capture_decode(manager)
-    assert not kv._clears_grants
+    assert not kv.kv_cache.clears_ends
 
 
 def test_a_placed_pool_is_never_asked(monkeypatch):
@@ -534,7 +534,7 @@ def test_a_placed_pool_is_never_asked(monkeypatch):
     manager = _attention(monkeypatch, kv, True)
     manager._placement = object()
     monkeypatch.setattr(manager, "_context_parallel_wrapper", lambda *args: "placed")
-    assert _capture_decode(manager) == "placed" and not kv._clears_grants
+    assert _capture_decode(manager) == "placed" and not kv.kv_cache.clears_ends
 
 
 def test_a_pool_keeps_clearing_when_another_attention_over_it_has_no_kernel(monkeypatch):
@@ -779,7 +779,7 @@ def test_decode_propagates_capture_failures(monkeypatch, failure_mode):
 
     with pytest.raises(RuntimeError, match="capture failed"):
         _capture_decode(manager)
-    assert manager._decode_fmha and not kv._clears_grants
+    assert manager._decode_fmha and not kv.kv_cache.clears_ends
 
 
 @pytest.mark.parametrize("order", [(True, False), (False, True)])
