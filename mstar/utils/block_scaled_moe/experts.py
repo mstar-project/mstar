@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vLLM 01aeb8a vllm/models/inkling2/nvidia/moe.py (Inkling2MoE.forward, Inkling2Experts.forward)
-"""One Inkling 2 MoE layer as one custom op, so torch.compile traces it as a leaf and CUDA graphs capture its
-kernels. On Blackwell (`inkling2_moe`): router and top-k with the input quantized into the expert layout
+"""One MoE layer's routed experts as one custom op, so torch.compile traces it as a leaf and CUDA graphs capture its
+kernels. On Blackwell (`block_scaled_moe`): router and top-k with the input quantized into the expert layout
 (`moe.route`), the gate/up GEMM, the softcapped SwiGLU times the routing weight quantized for the down GEMM, the down
-GEMM and the combine. On Hopper (`inkling2_moe_sm90`): router and top-k (`moe_sm90.select_experts`), Humming's GEMMs
-on bf16 activations around the bf16 SwiGLU, and the combine.
+GEMM and the combine. On Hopper (`block_scaled_moe_sm90`): router and top-k (`moe_sm90.select_experts`), Humming's
+GEMMs on bf16 activations around the bf16 SwiGLU, and the combine.
 
-`load_kernels` must run before any CUDA graph is captured (the GEMM cubins cannot load during a capture);
-`Inkling2Experts.finalize` does it.
+`load_kernels` must run before any CUDA graph is captured (the GEMM cubins cannot load during a capture); the module
+that holds the experts calls it at load, as `Inkling2Experts.finalize` does.
 """
 
 from __future__ import annotations
@@ -24,14 +24,14 @@ from .moe import NUM_COUNTERS, combine, route
 from .moe_sm90 import HummingExperts, select_experts
 from .trtllm_bmm import bmm, check_cubins, expert_plan, load_kernels
 
-__all__ = ["NUM_COUNTERS", "HummingExperts", "check_cubins", "inkling2_moe", "inkling2_moe_sm90", "load_kernels",
-           "register_humming"]
+__all__ = ["NUM_COUNTERS", "HummingExperts", "block_scaled_moe", "block_scaled_moe_sm90", "check_cubins",
+           "load_kernels", "register_humming"]
 
 
 # `counters` and `counts` are the routing kernels' scratch: they count into them and zero them again before they
 # return. Declared mutated, so two calls on one layer's scratch are ordered and never overlap.
-@torch.library.custom_op("mstar::inkling2_moe", mutates_args=("counters", "counts"))
-def inkling2_moe(
+@torch.library.custom_op("mstar::block_scaled_moe", mutates_args=("counters", "counts"))
+def block_scaled_moe(
     x: torch.Tensor,
     is_padding: torch.Tensor | None,
     gate_weight: torch.Tensor,
@@ -79,7 +79,7 @@ def inkling2_moe(
     return combine(down, routing[0], topk, x.dtype)
 
 
-@inkling2_moe.register_fake
+@block_scaled_moe.register_fake
 def _(x, is_padding, gate_weight, gate_bias, counters, counts, expert_bounds, ones, w13, s13, w2, s2, a13, d13, a2,
       d2, topk, route_scale, gate_cap, up_cap):
     return x.new_empty(x.shape)
@@ -92,14 +92,14 @@ _HUMMING_KEYS = itertools.count()
 
 
 def register_humming(experts: HummingExperts) -> int:
-    """The key `inkling2_moe_sm90` finds ``experts`` by while the caller holds them."""
+    """The key `block_scaled_moe_sm90` finds ``experts`` by while the caller holds them."""
     key = next(_HUMMING_KEYS)
     _HUMMING[key] = experts
     return key
 
 
-@torch.library.custom_op("mstar::inkling2_moe_sm90", mutates_args=())
-def inkling2_moe_sm90(
+@torch.library.custom_op("mstar::block_scaled_moe_sm90", mutates_args=())
+def block_scaled_moe_sm90(
     x: torch.Tensor,
     is_padding: torch.Tensor | None,
     gate_weight: torch.Tensor,
@@ -111,7 +111,7 @@ def inkling2_moe_sm90(
     gate_cap: float,
     up_cap: float,
 ) -> torch.Tensor:
-    """`inkling2_moe` on Hopper, with the weights in the `HummingExperts` registered as ``layer``."""
+    """`block_scaled_moe` on Hopper, with the weights in the `HummingExperts` registered as ``layer``."""
     if x.shape[0] == 0:
         return x.new_empty(x.shape)
     x = x.contiguous()
@@ -121,6 +121,6 @@ def inkling2_moe_sm90(
     return combine(down, src2dst, topk, x.dtype)
 
 
-@inkling2_moe_sm90.register_fake
+@block_scaled_moe_sm90.register_fake
 def _(x, is_padding, gate_weight, gate_bias, expert_bounds, layer, topk, route_scale, gate_cap, up_cap):
     return x.new_empty(x.shape)

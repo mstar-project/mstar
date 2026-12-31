@@ -17,6 +17,7 @@ from types import MappingProxyType
 
 from mstar.engine.resources.sampler.config import (
     BOOL_KNOBS,
+    EXTRA_INT_KNOB_RULES,
     INT_KNOB_RULES,
     REAL_KNOB_RULES,
     SamplingReqConfig,
@@ -38,7 +39,7 @@ SAMPLING_KEYS = (
 # the ASR references decode greedily; a checkpoint's generation_config.json overrides
 GREEDY_SAMPLING: Mapping[str, object] = MappingProxyType({"temperature": 0.0, "top_p": 1.0})
 
-_INT_RULES = {**INT_KNOB_RULES, "max_output_tokens": (">= 1", lambda v: v >= 1)}
+_INT_RULES = {**INT_KNOB_RULES, **EXTRA_INT_KNOB_RULES, "max_output_tokens": (">= 1", lambda v: v >= 1)}
 _STRS = ("language", "task", "initial_prompt", "assistant_prefix")
 _TIMESTAMPS = (False, True, "segment", "word")
 
