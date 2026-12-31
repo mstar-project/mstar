@@ -107,6 +107,7 @@ def test_warm_positronic_payload_passes_the_real_e5_decoder_and_ready_config():
 
 
 def test_cold_openpi_probe_saves_21x10_actions(tmp_path):
+    pytest.importorskip("websockets")  # praxis_wire connects with it
     seen = []
 
     async def handle(request):
@@ -139,6 +140,7 @@ def test_cold_openpi_probe_saves_21x10_actions(tmp_path):
 
 
 def test_positronic_probe_checks_warm_reset_and_phase_latency(tmp_path):
+    pytest.importorskip("websockets")  # praxis_wire connects with it
     seen = []
 
     async def handle(request):

@@ -992,6 +992,7 @@ def test_non_finite_actions_fail_and_never_calibrate_a_limit(tmp_path):
 
 
 def test_sse_errors_dead_servers_undecodable_outputs_and_base_only_gaps(tmp_path):
+    pytest.importorskip("websockets")  # request_path imports it
     from benchmark.eval.e2e import request_path
 
     class Resp:
