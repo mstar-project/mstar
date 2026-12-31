@@ -10,7 +10,8 @@ values a destination already holds, as in a steady decode batch.
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -89,6 +90,7 @@ class PinnedStager:
         self._streams: list[list] = [[] for _ in range(depth)]
         self._events: list[list[torch.Event]] = [[] for _ in range(depth)]
         self._lock = threading.Lock()
+        self._lending_thread: int | None = None
         self._pinned = torch.accelerator.is_available()
         self._memcpy = _cuda_memcpy_async() if self._pinned else None
         self.copies = 0  # copies issued, for tests and accounting
@@ -114,8 +116,14 @@ class PinnedStager:
         ]
         streams.clear()
 
+    def _check_not_lending(self) -> None:
+        if self._lending_thread == threading.get_ident():
+            raise RuntimeError("PinnedStager cannot be used re-entrantly inside its own lend() block")
+
     def _claim(self, total: int) -> int:
         """Where ``total`` values go in the arena, contiguous; under the lock."""
+        if total < 0:
+            raise ValueError(f"PinnedStager claim size must be non-negative, got {total}")
         if total > self._seg_numel:
             self._grow(total)
         elif self._off + total > self._seg_numel:
@@ -149,6 +157,7 @@ class PinnedStager:
         ``dst`` already holds exactly this: the copy that put it there is
         ahead of anything that reads ``dst`` after this call.
         """
+        self._check_not_lending()
         n = len(values)
         if n > dst.numel():
             raise ValueError(f"{n} values do not fit a destination of {dst.numel()}")
@@ -202,6 +211,7 @@ class PinnedStager:
         """Fill each of ``dsts`` from consecutive ``values``, in order: one
         non-blocking copy per destination, all out of one claim on the arena,
         so a flush of many runs takes the lock and checks the ring once."""
+        self._check_not_lending()
         if not dsts:
             return
         capability = DeviceCapability.of(dsts[0].device)
@@ -241,6 +251,38 @@ class PinnedStager:
             if stream not in streams:
                 streams.append(stream)
             self.copies += len(dsts)
+
+    @contextmanager
+    def lend(self, numel: int, device: torch.device) -> Iterator[np.ndarray]:
+        """``numel`` values of the arena to write, for copies the stager doesn't
+        issue itself (a library's). Inside the ``with``, fill them and queue the
+        copies on ``device``'s current stream, or on one it then waits for: the
+        segment isn't rewritten until that stream has passed them. The lock is
+        held throughout, so the block can't use this stager.
+        """
+        if numel < 0:
+            raise ValueError(f"PinnedStager.lend requires non-negative numel, got {numel}")
+        self._check_not_lending()
+        with self._lock:
+            at = self._claim(numel)
+            self._lending_thread = threading.get_ident()
+            try:
+                yield self._view[at:at + numel]
+            finally:
+                self._lending_thread = None
+                stream = self._current_stream(torch.device(device))
+                if stream is not None and stream not in self._streams[self._seg]:
+                    self._streams[self._seg].append(stream)
+
+    def _current_stream(self, device: torch.device):
+        """``device``'s current stream as ``_streams`` holds it, None where a
+        copy is done when it returns."""
+        if self._memcpy is not None and device.type == "cuda":
+            index = torch.cuda.current_device() if device.index is None else device.index
+            return torch._C._cuda_getCurrentRawStream(index)
+        if self._pinned and DeviceCapability.of(device).is_accelerator:
+            return torch.accelerator.current_stream(device)
+        return None
 
 
 _H2D = 1  # cudaMemcpyHostToDevice
