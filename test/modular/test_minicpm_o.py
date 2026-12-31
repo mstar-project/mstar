@@ -91,7 +91,7 @@ def a_config(**kwargs) -> MiniCPMOConfig:
 def a_model(tmp_path, **kwargs):
     """A MiniCPMOModel off a shrunk config.json, a stand-in tokenizer and a 2 s bundled
     voice clip: no weights, and no chat template."""
-    import soundfile as sf
+    sf = pytest.importorskip("soundfile")
     from test_trust_remote_code import MINICPM_O_CONFIG, _tokenizer_dir
 
     from mstar.model.minicpm_o.minicpm_o_model import VOICES, MiniCPMOModel

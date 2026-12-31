@@ -3,6 +3,7 @@ check FlashInfer against an explicit FP32 PyTorch attention reference."""
 
 import importlib.util
 import itertools
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 import yaml
 
@@ -102,7 +104,11 @@ class SlidingWindowTests(unittest.TestCase):
             BatchPrefillWithPagedKVCacheWrapper=MagicMock(side_effect=lambda *a, **kw: MagicMock()),
             BatchDecodeWithPagedKVCacheWrapper=MagicMock(side_effect=lambda *a, **kw: MagicMock()),
         )
-        self.enterContext(patch.dict("sys.modules", {"flashinfer": self.fake}))
+        # That one entry: `patch.dict` puts the whole table back, which drops each module first imported under it and
+        # leaves the ops it registered, so the next test to import it is refused.
+        modules = pytest.MonkeyPatch()
+        modules.setitem(sys.modules, "flashinfer", self.fake)
+        self.addCleanup(modules.undo)
 
     def test_window_validation(self):
         for value in (0, -1, True, False, 4.0, "4"):
