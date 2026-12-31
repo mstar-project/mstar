@@ -46,7 +46,7 @@ def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropp
         resident=planner,
         accelerator_graph_runner=SimpleNamespace(
             max_batch_size_for=lambda walk: 8 if capped else None,
-            select_batched_bucket=lambda walk, bs: None if (walk, bs) in dropped else BucketKey(walk, bs, bs * 8),
+            captures_batch=lambda walk, bs: (walk, bs) not in dropped,
             dropped_buckets=[BucketKey(graph_walk=walk, bs=bs, num_tokens=bs * 8) for walk, bs in dropped],
         ),
     )

@@ -74,6 +74,29 @@ def test_a_decode_step_holds_no_more_requests_than_the_largest_size_captured(cap
     assert runner.max_batch_size_for("decode") == cap
 
 
+def test_a_walk_whose_configs_are_all_blocked_has_no_cap():
+    _, runner = _captured_sizes(None)
+    _capture(runner, "decode", [1, 2, 4])
+    runner._blocked_configs = set(range(len(runner.capture_configs)))
+
+    assert runner.max_batch_size_for("decode") is None
+
+
+def test_a_batch_is_captured_only_if_every_key_of_its_walk_has_it():
+    """A verify step planned ahead can come under any of them, and one without a graph reads the host's lengths."""
+    captured = {(None, 8), ("wide", 4)}
+    runner = SimpleNamespace(
+        _capture_configs=[
+            SimpleNamespace(replay_graph_walks={"verify"}, additional_key_info=key) for key in (None, "wide", "blocked")
+        ],
+        _blocked_configs={2},
+        select_batched_bucket=lambda walk, bs, key: (key, bs) if (key, bs) in captured else None,
+    )
+    assert not AcceleratorGraphRunner.captures_batch(runner, "verify", 8)
+    captured.add(("wide", 8))
+    assert AcceleratorGraphRunner.captures_batch(runner, "verify", 8)
+
+
 def test_a_mixed_step_can_hold_a_prompt_beside_every_decode_row_whatever_was_captured():
     """A prompt joins a mixed step only while its decode rows are under the cap, so with a lower one it would wait for
     chats to finish."""

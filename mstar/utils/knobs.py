@@ -159,7 +159,10 @@ def decode_step_requests() -> int:
     batch sizes end at the first that does, or at 128 with a drafter. With 512
     chats on Qwen3-8B, steps of 512 write 1.1x the tokens a second of steps of
     256 while the KV pool has room, and 0.92x once it's full."""
-    return int(_setting("decode_step_requests", "256"))
+    value = _setting("decode_step_requests", "256")
+    if not value.isdecimal() or int(value) == 0:
+        raise ValueError(f"MSTAR_DECODE_STEP_REQUESTS must be a positive integer, got {value!r}")
+    return int(value)
 
 
 def ingraph_decode_rope() -> bool:

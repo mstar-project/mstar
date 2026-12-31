@@ -1642,6 +1642,15 @@ class AcceleratorGraphRunner:
             for i, config in enumerate(self._capture_configs) if i not in self._blocked_configs
         )
 
+    def captures_batch(self, graph_walk: str, bs: int) -> bool:
+        """Whether a batch of ``bs`` finds a batched bucket under every key
+        this walk is captured with (``additional_key_info``)."""
+        return all(
+            self.select_batched_bucket(graph_walk, bs, config.additional_key_info) is not None
+            for i, config in enumerate(self._capture_configs)
+            if i not in self._blocked_configs and graph_walk in config.replay_graph_walks
+        )
+
     def max_batch_size_for(self, graph_walk: str) -> int | None:
         """The most requests a batch of this walk should hold, or None for no cap.
 
@@ -1664,6 +1673,8 @@ class AcceleratorGraphRunner:
             if i not in self._blocked_configs and graph_walk in config.replay_graph_walks
             and config.caps_eager_batch_size and self._batch_sizes(config)
         ), default=None)
+        if configured is None:
+            return None
         captured = max((
             key.bs for key, bucket in self._buckets.items()
             if key.graph_walk == graph_walk and bucket.config.caps_eager_batch_size and not _is_packed(bucket.config)

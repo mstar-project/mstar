@@ -1097,7 +1097,7 @@ class Engine:
             cap = None if runner is None else runner.max_batch_size_for(walk)
             if cap is None:
                 problems.append("a batch past its captures runs eager, on the host's lengths")
-            elif runner.select_batched_bucket(walk, cap) is None:
+            elif not runner.captures_batch(walk, cap):
                 dropped = [key for key in runner.dropped_buckets if key.graph_walk == walk]
                 problems.append(f"its captures {dropped} failed, so a batch of {cap} runs eager, on the host's lengths")
             if self._graph_runtime is not None and self._graph_runtime.schedules_tp_serially(node_name):

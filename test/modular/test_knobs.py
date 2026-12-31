@@ -54,6 +54,13 @@ def test_a_decode_step_holds_a_positive_number_of_requests(value):
         knobs.check({"decode_step_requests": value})
 
 
+@pytest.mark.parametrize("value", ["0", "-1", "many"])
+def test_the_environment_cant_ask_for_a_decode_step_with_no_requests(monkeypatch, value):
+    monkeypatch.setenv("MSTAR_DECODE_STEP_REQUESTS", value)
+    with pytest.raises(ValueError, match="positive integer"):
+        knobs.decode_step_requests()
+
+
 def test_step_thread_core_from_the_config_and_the_environment(monkeypatch):
     assert knobs.step_thread_core() == "auto"
     # yaml reads a bare off as False
