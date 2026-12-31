@@ -314,7 +314,9 @@ def _probe_fi(device: torch.device) -> bool:
         fp8_blockscale_gemm_sm90(torch.zeros(64, 128, dtype=torch.bfloat16, device=device), w,
                                  None, torch.ones(1, 1, device=device))
         return True
-    except Exception:  # noqa: BLE001 — not built for this GPU / version: cuBLAS instead
+    except Exception as exc:  # noqa: BLE001 - not built for this GPU / version, or its JIT build failed
+        logger.warning("flashinfer block-scaled fp8 GEMM unavailable (%r); dense fp8 up to %d tokens takes "
+                       "cuBLAS's or the w8a16 kernel", exc, _FI_MAX_TOKENS)
         return False
 
 

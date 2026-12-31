@@ -171,6 +171,34 @@ def test_bagel_decode_runs_one_fewer_than_max_output_tokens():
     assert _bagel_model().get_loop_caps(max_output_tokens=16)["decode_loop"] == 15
 
 
+# ── command_a_plus ──────────────────────────────────────────────────────────
+
+def test_command_a_plus_every_declared_sampling_knob_reaches_the_sampler(tmp_path):
+    from mstar.model.command_a_plus.command_a_plus_model import DEFAULT_SAMPLING, CommandAPlusModel
+    from mstar.model.command_a_plus.config import SAMPLER as COMMAND_A_PLUS_SAMPLER
+    from mstar.model.components.request_kwargs import sampling_defaults
+
+    model = object.__new__(CommandAPlusModel)
+    declared = model.request_kwargs()
+    base = model.get_request_resource_configs([], [], {})[COMMAND_A_PLUS_SAMPLER]
+    sent = {
+        "temperature": 0.0, "top_p": 0.5, "top_k": 7, "min_p": 0.2, "repetition_penalty": 1.3,
+        "ignore_eos": True, "penalize_prompt": False,
+    }
+    for key, value in sent.items():
+        assert key in declared
+        config = model.get_request_resource_configs([], [], {key: value})[COMMAND_A_PLUS_SAMPLER]
+        assert getattr(config, key) == value and getattr(base, key) != value
+    assert model.get_max_output_tokens(max_output_tokens=9) == 9
+    assert declared == set(sent) | {"messages", "max_output_tokens"}
+
+    # Token-id-only generation_config preserves the recipe; explicit knobs layer over it.
+    (tmp_path / "generation_config.json").write_text(json.dumps({"bos_token_id": 2, "eos_token_id": 255001}))
+    assert sampling_defaults(tmp_path, DEFAULT_SAMPLING) == dict(DEFAULT_SAMPLING)
+    (tmp_path / "generation_config.json").write_text(json.dumps({"temperature": 0.3}))
+    assert sampling_defaults(tmp_path, DEFAULT_SAMPLING)["temperature"] == 0.3
+
+
 
 # ── higgs_audio ─────────────────────────────────────────────────────────────
 
@@ -715,6 +743,49 @@ def test_vjepa2_ac_inputs_must_be_numeric(vjepa2_ac_model):
         vjepa2_ac_model.process_prompt(None, ["video"], ["video"], rollout_horizon=5, **good)
     out = vjepa2_ac_model.process_prompt(None, ["video"], ["video"], rollout_horizon=4, **good).new_input_tensors
     assert out["actions"][0].shape == (4, 7)
+
+
+def test_vjepa2_streaming_rollout_walk_selection_and_emit_boundaries(vjepa2_masked, vjepa2_ac_model):
+    """`stream_rollout=True` with `rollout_horizon > 1` selects the streaming walk
+    (`horizon=1` and unset horizon stay single-pass), and each rollout walk emits
+    `predicted_hidden` either from the section or from `accumulated_outputs`, never both."""
+    from mstar.graph.base import GraphNode, Loop, Sequential
+    from mstar.graph.special_destinations import EMIT_TO_CLIENT
+
+    for kind, model in (("masked", vjepa2_masked), ("ac", vjepa2_ac_model)):
+        assert model._initial_walk(None) == VJepa2Model.PREFILL_VIDEO
+        assert model._initial_walk({}) == VJepa2Model.PREFILL_VIDEO
+        assert model._initial_walk({"stream_rollout": True}) == VJepa2Model.PREFILL_VIDEO
+        assert model._initial_walk({"rollout_horizon": 1}) == VJepa2Model.PREFILL_VIDEO
+        assert model._initial_walk({"rollout_horizon": 1, "stream_rollout": True}) == VJepa2Model.PREFILL_VIDEO
+        assert model._initial_walk({"rollout_horizon": 4}) == VJepa2Model.PREFILL_VIDEO_ROLLOUT
+        assert model._initial_walk({"rollout_horizon": 4, "stream_rollout": False}) == VJepa2Model.PREFILL_VIDEO_ROLLOUT
+        assert model._initial_walk({"rollout_horizon": 4, "stream_rollout": True}) == (
+            VJepa2Model.PREFILL_VIDEO_ROLLOUT_STREAMING
+        )
+
+        walks = model.get_graph_walk_graphs()
+        batched_walk = walks[VJepa2Model.PREFILL_VIDEO_ROLLOUT]
+        streaming_walk = walks[VJepa2Model.PREFILL_VIDEO_ROLLOUT_STREAMING]
+        assert isinstance(batched_walk, Sequential) and isinstance(streaming_walk, Sequential)
+        b_loop = next(s for s in batched_walk.sections if isinstance(s, Loop))
+        s_loop = next(s for s in streaming_walk.sections if isinstance(s, Loop))
+        assert isinstance(b_loop.section, GraphNode) and isinstance(s_loop.section, GraphNode)
+
+        # Streaming emits per-iter (persist=False) on section.outputs, never accumulated_outputs.
+        s_emits = [e for e in s_loop.section.outputs if e.next_node == EMIT_TO_CLIENT and e.name == "predicted_hidden"]
+        assert len(s_emits) == 1 and s_emits[0].persist is False
+        assert s_loop.accumulated_outputs == []
+        s_loopbacks = {e.name for e in s_loop.section.outputs if e.next_node == "rollout_predictor"}
+        assert {"encoder_hidden", "predicted_hidden"} <= s_loopbacks
+
+        # Batched emits via accumulated_outputs only, never on section.outputs.
+        assert any(e.next_node == EMIT_TO_CLIENT and e.name == "predicted_hidden" for e in b_loop.accumulated_outputs)
+        assert not any(e.next_node == EMIT_TO_CLIENT and e.name == "predicted_hidden" for e in b_loop.section.outputs)
+
+        assert b_loop.section.input_names == s_loop.section.input_names
+        if kind == "ac":
+            assert {"actions", "states"} <= set(s_loop.section.input_names)
 
 
 

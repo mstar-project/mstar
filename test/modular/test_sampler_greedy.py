@@ -483,37 +483,47 @@ def test_the_triton_argmax_is_torchs(bs, vocab, dtype):
 
 @cuda
 @pytest.mark.parametrize("bs", [1, 16, 64])
-def test_the_greedy_capture_draws_what_the_full_sampler_draws_at_temperature_0(bs):
-    """On the same logits: the full sampler's one-hot at temperature 0 and the
-    argmax, ties included, and the greedy draw captured and replayed."""
-    vocab = 248320
-    gen = torch.Generator(device="cuda").manual_seed(bs)
+@pytest.mark.parametrize("vocab, greedy", [(248320, True), (64, False)], ids=["wide-lean", "fused-full"])
+def test_the_greedy_capture_draws_what_the_full_sampler_draws_at_temperature_0(bs, vocab, greedy):
+    """On the same logits: the full sampler at temperature 0 (FlashInfer past
+    FUSED_SAMPLE_MAX_VOCAB, ``fused_sample`` up to it) and the argmax, ties
+    included, and the draw captured and replayed across seeds and offsets."""
+    if vocab > FUSED_SAMPLE_MAX_VOCAB:
+        pytest.importorskip("flashinfer")
+    gen = torch.Generator(device="cuda").manual_seed(bs + vocab)
     logits = (torch.randn(bs, vocab, device="cuda", generator=gen) * 4).to(torch.bfloat16)
     for r in range(0, bs, 2):
-        logits[r, torch.randint(0, vocab, (2,), device="cuda", generator=gen)] = 30.0
+        # two distinct indices so narrow vocabularies always hit a real tie
+        a = torch.randint(0, vocab, (1,), device="cuda", generator=gen)
+        b = (a + torch.randint(1, vocab, (1,), device="cuda", generator=gen)) % vocab
+        logits[r, torch.cat([a, b])] = 30.0
     zeros = dict(device="cuda")
+    seeds = torch.arange(bs, dtype=torch.long, **zeros)
     full = sampler_utils.sample_accelerator_graphable_gpu(
         logits, torch.zeros(bs, **zeros), torch.zeros(bs, dtype=torch.int32, **zeros), torch.ones(bs, **zeros),
-        torch.arange(bs, dtype=torch.long, **zeros), torch.zeros(bs, dtype=torch.long, **zeros),
+        seeds, torch.arange(bs, dtype=torch.long, **zeros),
     )
     sampler = sampler_utils.AcceleratorGraphableSampler(
         temperature_buf=torch.zeros(bs, **zeros), top_k_buf=torch.zeros(bs, dtype=torch.int32, **zeros),
-        top_p_buf=torch.ones(bs, **zeros), seed_buf=torch.zeros(bs, dtype=torch.long, **zeros),
+        top_p_buf=torch.ones(bs, **zeros), seed_buf=seeds.clone(),
         offset_buf=torch.zeros(bs, dtype=torch.long, **zeros),
         last_token_buf=torch.zeros(bs, dtype=torch.long, **zeros),
     )
     static = logits.clone()
-    sampler.sample(list(range(bs)), static, greedy=True)
+    for _ in range(2):
+        sampler.sample(list(range(bs)), static, greedy=greedy)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-        sampler.sample(list(range(bs)), static, greedy=True)
+        sampler.sample(list(range(bs)), static, greedy=greedy)
     torch.cuda.current_stream().wait_stream(stream)
-    sampler.last_token_buf.zero_()
-    sampler.offset_buf.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
     assert torch.equal(full, torch.argmax(logits, dim=-1))
-    assert torch.equal(sampler.last_token_buf, full)
-    assert sampler.offset_buf.tolist() == [_rng_offset_stride("cuda", vocab)] * bs
+    sampler.offset_buf.zero_()
+    for step in range(1, 5):
+        sampler.seed_buf.copy_(seeds + step * 100)
+        sampler.last_token_buf.fill_(-1)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(sampler.last_token_buf, full)
+    assert sampler.offset_buf.tolist() == [4 * _rng_offset_stride("cuda", vocab)] * bs

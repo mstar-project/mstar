@@ -90,6 +90,10 @@ request_log = logging.getLogger(REQUEST_LOGGER)
 # an admitted request's pages.
 _DEBUG_ASSERTS = os.environ.get("MSTAR_KV_DEBUG_ASSERTS", "0") == "1"
 
+# Off by default: fills the pages of every grant with NaN and waits for it, to
+# find a place that `clear_grants` misses.
+_POISON_PAGES = os.environ.get("MSTAR_KV_POISON_FREE_PAGES", "0") == "1"
+
 
 class KVPageCounts(NamedTuple):
     used: int
@@ -341,8 +345,11 @@ class KVManager(AttentionResource):
         self._trails_counts = _DEBUG_ASSERTS and leads and self._world_size > 1
         # set by the engine on rank 0 of a TP node
         self.journal: Callable[..., None] | None = None
-        # set by the engine on every rank so request-log lines print the wire id, not the worker's handle
+        # set by the engine on every rank so request-log lines print the wire id, not the worker's handle.
+        # Main thread only: the graph runtime releases the GIL inside a call and raises on a second caller meanwhile.
         self.rid_str: Callable[[Any], str] = str
+        # handle -> wire id, resolved at ingest for the admission line, which the GPU thread writes
+        self._wire_rids: dict[Any, str] = {}
         self._nodes = nodes
         if _DEBUG_ASSERTS and tp_cache:
             self._arena.trail = (0, 0)
@@ -401,7 +408,7 @@ class KVManager(AttentionResource):
         if not self.config.grows_at_boot:
             return 0
         held = self.kv_cache.nbytes + sum(planes.nbytes for planes in self.kv_cache.aux.values())
-        return held // self.config.num_units * self.config.sequence_units
+        return held // self.config.num_units * self.config.running_units
 
     def grow(self, sequences: float) -> None:
         """Reopen the pool with new storage, at the fewest pages any rank of the instance has room for."""
@@ -409,7 +416,7 @@ class KVManager(AttentionResource):
         if not cfg.grows_at_boot:
             return
         # `pages_of` rounds down, and the pool opened with a page count rounded up
-        num_pages = max(cfg.max_num_pages, cfg.pages_of(cfg.num_units + int(sequences * cfg.sequence_units)))
+        num_pages = max(cfg.max_num_pages, cfg.pages_of(cfg.num_units + int(sequences * cfg.running_units)))
         if self._comm_group is not None:
             [num_pages] = self._comm_group.agree([num_pages])
         with self._lock:
@@ -429,7 +436,7 @@ class KVManager(AttentionResource):
                 self._share_index()
         logger.info(
             "KV %s: %d pages, %.2f GiB, or %d sequences of %d tokens", self.name, num_pages,
-            self.kv_cache.nbytes / 2**30, cfg.request_pages // cfg.sequence_units, cfg.max_seq_len,
+            self.kv_cache.nbytes / 2**30, cfg.request_pages // cfg.running_units, cfg.max_seq_len,
         )
 
     @classmethod
@@ -448,6 +455,25 @@ class KVManager(AttentionResource):
             nodes=info.nodes,
             host_allowance=info.host_allowance,
         )
+
+    def clear_grants(self) -> None:
+        """From now on, never show a request what an earlier owner of its pages left past its end. An attention asks for
+        this when its kernel multiplies the values there by zero, since a NaN or inf among them would make the row NaN.
+        It asks at capture, before any request holds a page, and it then holds for every attention over the pool.
+
+        A step writes in order, so an earlier owner can only show in the page a stream ends inside:
+
+        - `admit` zeroes the last page of a grant, the one its request may not fill;
+        - `admit` zeroes the page a prompt's chunk stops inside, when the rest of the prompt has the pages past it;
+        - a remote transfer and a cached image copy clear only the slots the copy does not fill.
+
+        A copy from the host overwrites its pages whole, tails included. What a rewind, a reset or a fork uncovers is
+        the request's own, and a finite value there changes nothing."""
+        with self._lock:
+            if not self.kv_cache.clears_ends:
+                # compiles the kernel, and one that can't launch fails the capture and not a request
+                self.kv_cache.clear_slots(SINK_PAGE)
+                self.kv_cache.clears_ends = True
 
     def read_refusal(self, spec: "NodeResourceSpec") -> str | None:
         """Why ``spec``, a resource that depends on this pool, can't read the format the pool is stored in, or None.
@@ -629,7 +655,9 @@ class KVManager(AttentionResource):
             if filed := writes.land():
                 self.journal(MoveKind.FILE, None, filed)
             if writes.queued and not writes.backlog:
-                self.journal(MoveKind.TAKE, None, writes.take_all())
+                queued, taken = len(writes.queued), writes.take_all()
+                if taken or len(writes.queued) < queued:
+                    self.journal(MoveKind.TAKE, None, taken)
 
     def _replay_host_copies(self, kind: MoveKind, rid: str | None, label: str, count: int) -> None:
         """`order_host_copies` and `_fetch_from_host` as rank 0 ran them. This rank's own copies can be behind rank
@@ -682,7 +710,7 @@ class KVManager(AttentionResource):
         request_log.debug(
             "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
             "prompt already cached %s, replica %s",
-            self.name, self.rid_str(segment.request_id), segment.label,
+            self.name, self._wire_rids.get(segment.request_id, segment.request_id), segment.label,
             matched, chain.keyed_pages, chain.from_host,
             bool(matched) and matched == chain.keyed_pages,
             self._replica,
@@ -715,6 +743,9 @@ class KVManager(AttentionResource):
         self._touch_plan_cache(rid)
         if overrides is None:
             overrides = KVReqConfig()
+        # only a request with keys gets an admission line
+        if overrides.prefix_keys and request_log.isEnabledFor(logging.DEBUG):
+            self._wire_rids[rid] = self.rid_str(rid)
         # guards `_streams`/`_overrides` against a concurrent admit/plan/commit
         # or reset/remove on another thread (see `_lock`)
         with self._lock:
@@ -875,6 +906,9 @@ class KVManager(AttentionResource):
                 if not alloc_res.success:
                     return AdmitOutcome(ok=False, reason=alloc_res.error)
 
+                if alloc_res.new_pages:
+                    # Leave the arriving slots to the transport, whichever stream it writes on.
+                    self.kv_cache.clear_end(alloc_res.new_pages[-1], (new_len - 1) % self.config.tokens_per_page + 1)
                 fut = self._transfer.start_async_retrieve(
                     start_len=old_len, end_len=new_len,
                     local_page_indices=stream.page_indices,
@@ -1032,7 +1066,32 @@ class KVManager(AttentionResource):
         return copy
 
     def _start_fetch(self, copy: HostCopy) -> None:
-        copy.event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=copy.pages, cpu=copy.source))
+        """Queue ``copy``'s copies, without the lock. A copy that fails to launch lands with nothing to file, and its
+        request computes those tokens. Above one rank it stops the worker, since the other ranks' copies land."""
+        try:
+            event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=copy.pages, cpu=copy.source))
+        except Exception as exc:
+            if self._orders_host:
+                raise SystemExit(
+                    f"KV {self.name}: copying {len(copy.pages)} cached pages back from the host failed, and the other "
+                    "ranks have theirs"
+                ) from exc
+            logger.exception(
+                "KV %s: copying %d cached pages back from the host failed, so %s computes them",
+                self.name, len(copy.pages), copy.rid,
+            )
+            with self._lock:
+                self._forget_arriving(copy)
+                copy.keys, copy.states = [], {}
+            # the copies that did launch still write these pages
+            try:
+                event = self._cpu_pool.record()
+            except Exception as exc:
+                raise SystemExit(
+                    f"KV {self.name}: no event could be recorded after the failed copy, so nothing can tell when its "
+                    "pages are safe to use"
+                ) from exc
+        copy.event = event
 
     def _state_boundary(self, rooted: list[bytes]) -> tuple[int, dict[bytes, list[int]]]:
         """The furthest of ``rooted``'s pages where every recurrent pool has a saved state, on the device or on the
@@ -1057,6 +1116,11 @@ class KVManager(AttentionResource):
             for stream in streams.values()
         ):
             self._looked_up.add(rid)
+
+    def _record_grant(self, grant: Reservation) -> None:
+        self._admit_reserved_pages.append(grant)
+        if not grant.group:
+            self.kv_cache.clear_end(grant.pages[-1])
 
     def admit(self, step: KVStep, ctx: StepContext) -> AdmitOutcome:
         if self._deferred:
@@ -1146,7 +1210,7 @@ class KVManager(AttentionResource):
                     if not alloc_res.success:
                         return AdmitOutcome(ok=False, reason=alloc_res.error)
                     if alloc_res.new_pages:
-                        self._admit_reserved_pages.append(Reservation(
+                        self._record_grant(Reservation(
                             rid, to_label, 0, alloc_res.new_pages, trail, alloc_res.took_back,
                         ))
 
@@ -1215,9 +1279,16 @@ class KVManager(AttentionResource):
                             ok=False, reason=self._sized_refusal(step, ctx, alloc_res.error),
                         )
                     if alloc_res.new_pages:
-                        self._admit_reserved_pages.append(Reservation(
+                        self._record_grant(Reservation(
                             rid, label, g, alloc_res.new_pages, trail, alloc_res.took_back,
                         ))
+
+            if ahead and self.kv_cache.clears_ends:
+                for segment, stream in marked:
+                    # a grant zeroed the last page a chunked row reserved, and this chunk can stop inside one before it
+                    page, filled = divmod(stream.stored_len + segment.span, page_size)
+                    if filled and stream.stored_len <= page * page_size and page < stream.page_indices.n - 1:
+                        self.kv_cache.clear_end(stream.page_indices[page])
 
             # marked here rather than in plan so the mark also covers
             # admit -> plan, where an offload would otherwise release pages
@@ -1489,6 +1560,8 @@ class KVManager(AttentionResource):
         laps = PhaseLaps(f"{ctx.plan_phase}.{self.name}.")
         self.reset_default_cursors()
         if ctx.resident is not None:
+            # the replay fills the slot's addressing, so no later step may skip staging it
+            self._addressing.forget(ctx.slot_lease.slot)
             bucket = ctx.slot_lease.bucket
             if bucket in ctx.resident.host_plan_free:
                 # nothing reads a plan of this step, and its graph fills the addressing
@@ -1542,12 +1615,6 @@ class KVManager(AttentionResource):
         laps.lap("full")
         if ctx.resident is None:
             self._build_addressing(res, step, ctx)
-        else:
-            # the replay fills the slot's addressing (a stream the step only
-            # reads has none), so no reuse may skip re-staging it
-            for label in res:
-                for group in range(len(self._groups)):
-                    self._addressing.forget(ctx.slot_lease.slot, (label, group))
         laps.lap("setup_states")
         self._mark_preplanned(step, ctx, res)
         return res
@@ -1799,6 +1866,21 @@ class KVManager(AttentionResource):
                     self._apply_fork(rid, from_label, to_label)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
+            if _POISON_PAGES and self.kv_cache.clears_ends and not ctx.capture:
+                self._assert_ends_clear(step, ctx)
+
+    def _assert_ends_clear(self, step: KVStep, ctx: StepContext) -> None:
+        """The step showed no row what an earlier owner left past its end (`clear_grants`)."""
+        for segment in step.segments:
+            stream = self._streams.get(segment.request_id, {}).get(segment.label)
+            if stream is None or segment_on_sink(ctx, step.sink, segment):
+                continue
+            page, end = divmod(stream.stored_len, self.config.tokens_per_page)
+            if end and self.kv_cache.holds_poison(stream.page_indices[page], end):
+                raise AssertionError(
+                    f"KV {self.name}: {segment.request_id}/{segment.label} ends at token {end} of page "
+                    f"{stream.page_indices[page]}, and the pool never cleared what follows"
+                )
 
     def _assert_layout(
         self, segment: Segment, stream: CacheStream, touched: list[tuple[int, int]], ctx: StepContext,
@@ -2512,6 +2594,11 @@ class KVManager(AttentionResource):
         for key in (*copy.keys, *copy.states):
             self._arriving.setdefault(key, copy)
 
+    def _forget_arriving(self, copy: HostCopy) -> None:
+        for key in (*copy.keys, *copy.states):
+            if self._arriving.get(key) is copy:
+                del self._arriving[key]
+
     def _index_arrived(self) -> None:
         """Index the pages of every copy from the host that has landed, unless rank 0 orders it."""
         if self._host_copies and not self._orders_host:
@@ -2539,9 +2626,7 @@ class KVManager(AttentionResource):
                 parent = self._index.page_for(copy.state_at)
                 if parent is not None and self._index.insert(name, page, parent, rest=rest):
                     taken.update(rest)
-            for key in (*copy.keys, *copy.states):
-                if self._arriving.get(key) is copy:
-                    del self._arriving[key]
+            self._forget_arriving(copy)
             self._cpu_pool.arena.release(copy.host_pages)
             self._arena.release([page for page in copy.pages if page not in taken])
             if copy.stream.host_copy is copy:
@@ -2776,6 +2861,7 @@ class KVManager(AttentionResource):
                 self._deferred.forget(rid)
                 self._dropped.pop(rid, None)
                 self._rebuilt.pop(rid, None)
+                self._wire_rids.pop(rid, None)
                 self.prefix_cache.forget(rid)
                 self._transfer.remove_request(rid)
             if _DEBUG_ASSERTS:
@@ -3303,14 +3389,14 @@ class KVManager(AttentionResource):
         stage it throws away, which a follower may never have planned."""
         if past and self._counts and past > self.admission.room_for(rid):
             return None
-        pages = self._arena.acquire(n)
+        pages = self._acquire(n)
         if undoable:
             return pages
         if pages is None and self._index is not None:
             # cached pages are the only ones that can be given back
             # without failing a request that is already running
             self._evict(n - self._arena.num_free)
-            pages = self._arena.acquire(n)
+            pages = self._acquire(n)
         if pages is None and self._counts:
             raise RuntimeError(
                 f"KV {self.name}: {rid}/{label} could not take {n} pages that its allotment and the room "
@@ -3318,6 +3404,12 @@ class KVManager(AttentionResource):
                 f"{len(self._index.evictable()) if self._index else 0} evictable, {self.pool.unused} allotted but "
                 "unused"
             )
+        return pages
+
+    def _acquire(self, n: int) -> list[int] | None:
+        pages = self._arena.acquire(n)
+        if _POISON_PAGES and pages:
+            self.kv_cache.poison(pages)
         return pages
 
     def _assert_scratch(self, step: KVStep, ctx: StepContext) -> None:

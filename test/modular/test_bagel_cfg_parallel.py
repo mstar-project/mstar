@@ -810,6 +810,29 @@ def test_remote_reset_generation_replaces_same_length_cached_kv(tmp_path):
     )
 
 
+@pytest.mark.parametrize("length", [0, 1, 3])
+def test_a_shorter_remote_replacement_uncovers_only_the_requests_own(tmp_path, length):
+    """It fits the page the receiver kept, so nothing is granted. What it uncovers there is the longer stream's, and the
+    slots neither filled were zeroed when the page was granted (`KVManager.clear_grants`)."""
+    manager = _shm_consumer_manager(tmp_path)
+    manager.clear_grants()
+    manager.kv_cache.tensor.fill_(float("nan"))
+    manager.ingest_request("request", KVReqConfig(needed_labels=["main"]))
+    path = tmp_path / "published.pt"
+    first_source = torch.ones((1, 1, 2, 4, 1, 1), dtype=torch.float32)
+    for generation, seq_len in enumerate((3, length)):
+        read = manager.admit_retrieve(
+            "request", "consumer", "decode",
+            _shm_publication(manager, path, first_source + generation, seq_len=seq_len, reset_generation=generation),
+        )
+        assert read.ok and read.ready
+
+    stream = manager._streams["request"]["main"]
+    held = manager.kv_cache.tensor[:, stream.page_indices[0]]
+    assert stream.stored_len == length and len(stream.page_indices) == 1
+    assert (held[:, :, :length] == 2).all() and (held[:, :, length:3] == 1).all() and (held[:, :, 3:] == 0).all()
+
+
 def test_kv_shm_directory_is_private_to_the_deployment(
     tmp_path, monkeypatch,
 ):

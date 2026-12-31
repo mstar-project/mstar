@@ -72,6 +72,13 @@ def test_the_factory_builds_the_rust_runtime():
     assert runtime._bookkeeping is bookkeeping
 
 
+def test_tensor_store_defaults_to_the_rust_bookkeeper():
+    """``_make_graph_runtime`` shares the store's bookkeeper via ``_rust``."""
+    bookkeeping = TensorStore().bookkeeping
+    assert type(bookkeeping) is RustTensorBookkeeping
+    assert hasattr(bookkeeping, "_rust")
+
+
 def test_a_communicator_other_than_the_rust_one_is_refused():
     """The runtime sends on a share of the communicator's transport, which
     only the Rust communicator has."""

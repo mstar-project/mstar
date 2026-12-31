@@ -86,6 +86,7 @@ print(reply.choices[0].message.content)
 - `response_format` is `wav` (the default) or `pcm`, and with `mstar-ai[audio]` also `mp3`, `flac` and `opus` (`opus` only at 8, 12, 16, 24 or 48 kHz output). A stream is `wav` or `pcm`.
 - A request streams with `stream: true` or with OpenAI's `stream_format`: `"audio"` sends the bytes as they are made, `"sse"` sends `speech.audio.delta` events and then `speech.audio.done`.
 - Orpheus, Qwen3-TTS, Fish S2 Pro and CosyVoice3 split a long input into sentences, synthesized as ordered requests that run ahead of playback (at most 32 pieces). `sentence_chunking: true` or `false` in `extra_body` turns this on or off for one request.
+- If a piece finishes with no audio, the server returns HTTP 500 instead of an empty 200. Once a multi-piece stream has started, an empty later piece ends an `"sse"` stream with an `error` event (no `speech.audio.done`) and aborts a raw audio stream.
 - On `qwen3_omni` the route returns the audio of the model's reply to `input`, not a reading of `input`.
 </Accordion>
 

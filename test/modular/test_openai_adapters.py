@@ -208,6 +208,7 @@ def test_text_chat_keeps_each_turn(tmp_path):
 
 def test_glm52_serves_text_chat():
     assert isinstance(adapters.get_adapter("glm52"), adapters.TextChatAdapter)
+    assert isinstance(adapters.get_adapter("qwen3_8b"), adapters.TextChatAdapter)
 
 
 def test_bagel_image(tmp_path):

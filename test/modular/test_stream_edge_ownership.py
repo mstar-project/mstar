@@ -16,6 +16,8 @@ import torch
 
 from mstar.communication.tensor_store import PythonTensorBookkeeping, TensorStore
 from mstar.communication.tensors import TensorCommunicationManager
+from mstar.engine.engine import ExecutingBatch
+from mstar.engine.resources.step import StepContext
 from mstar.graph.base import TensorPointerInfo
 from mstar.graph.runtime.base import ColumnarEdgeSpecs, SpeculationPrepOutput
 from mstar.streaming.chunk_policy import SlidingWindowChunkPolicy
@@ -53,6 +55,7 @@ class _Ledger(StreamBufferManager):
         super().__init__(*args)
         self.held: set[int] = set()
         self.popped: dict[int, object] = {}
+        self.owner: dict[int, int] = {}
         self.returned: set[int] = set()
         self.offered: list = []
 
@@ -60,6 +63,7 @@ class _Ledger(StreamBufferManager):
         se = super().pop_edge(sbuf, edge_name, request_id, **kwargs)
         if se is not None:
             self.popped[id(se)] = se
+            self.owner[id(se)] = request_id
             self.returned.discard(id(se))  # a re-pop of a returned chunk
         return se
 
@@ -74,6 +78,7 @@ class _Ledger(StreamBufferManager):
     def return_edge(self, request_id, streaming_edge):
         assert id(streaming_edge) not in self.held, "handed back a chunk the graph holds"
         assert id(streaming_edge) not in self.returned, "handed back twice"
+        assert self.owner[id(streaming_edge)] == request_id, "handed back under another rid"
         self.returned.add(id(streaming_edge))
         super().return_edge(request_id, streaming_edge)
 
@@ -89,6 +94,7 @@ class _Runtime:
     def __init__(self, streams: _Ledger, refuse: set[int]):
         self.streams, self.refuse = streams, refuse
         self.spec_held: dict[int, list] = {}  # rid -> chunks a speculation ingested
+        self.commits: list[tuple] = []
 
     def ingest_inputs_batch(self, block, can_buffer, is_streaming):
         for i, se in enumerate(self.streams.offered):
@@ -112,7 +118,13 @@ class _Runtime:
             input_edges=ColumnarEdgeSpecs.empty(), spec_id=SPEC_ID,
         )
 
+    def get_rid_string(self, rid):
+        return str(rid)
+
     def commit_speculation(self, spec_id, success, dropped_rids, node=None, wg_ids=(), scheduled_rids=()):
+        if not spec_id:
+            return
+        self.commits.append((spec_id, success, sorted(dropped_rids), sorted(scheduled_rids)))
         undone = self.spec_held if not success else {r: self.spec_held.get(r, []) for r in dropped_rids}
         for edges in undone.values():
             for se in edges:
@@ -154,7 +166,7 @@ def test_the_poll_holds_or_hands_back_every_chunk(refuse):
     assert not streams.unsettled()
 
 
-@pytest.mark.parametrize("success, dropped", [(False, set()), (True, set()), (True, {2})])
+@pytest.mark.parametrize("success, dropped", [(False, set()), (True, set()), (True, {1}), (True, {2})])
 @pytest.mark.parametrize("refuse", [set(), {1}])
 def test_a_speculation_hands_back_only_what_its_settle_undid(success, dropped, refuse):
     streams, runtime = _streams([1, 2], refuse)
@@ -184,6 +196,88 @@ def test_a_speculation_hands_back_only_what_its_settle_undid(success, dropped, r
     assert not streams.unsettled()
     kept = {id(se) for r, edges in runtime.spec_held.items() for se in edges if success and r not in dropped}
     assert streams.held == kept
+    assert spec.consumed_streaming_edges == {} and spec.spec_id == 0
+    expected_sched = sorted(r for r in prep.ready_rids if r not in dropped) if success else []
+    assert runtime.commits == [(SPEC_ID, success, sorted(dropped), expected_sched)]
+    if success:
+        # An error between the success settle and submit settles again with
+        # success=False; the stage is gone, so kept chunks stay held and nothing returns.
+        returned = set(streams.returned)
+        w.speculator.settle(spec, False)
+        assert streams.returned == returned
+        assert streams.held == kept
+
+
+def test_thread_outputs_drops_missing_rid_and_returns_its_streaming_edges():
+    """``Speculator.thread_outputs`` prunes every table on ``node_batch`` and
+    ``scheduled_batch`` for a rid whose batch N produced no loop-back output
+    (put first so any leftover loop variable would hit the kept rid), then
+    ``settle(..., spec.dropped)`` undoes only that rid's staged ingest and
+    hands its streaming chunk back under its own rid."""
+    streams, runtime = _streams([1, 2])
+    ctx = SpeculationContext(
+        graph_runtime=runtime, tensor_manager=streams._tensor_manager,
+        request_state=streams._request_state, scheduler=None, streams=streams,
+    )
+    prep = SpeculationPreparer(ctx)._prepare_dicts(
+        ScheduledBatch(node_name=NODE, graph_walk="w"), NODE, "w", [1, 2], None, PhaseLaps("t."),
+        None,
+    )
+    spec = Speculation(
+        scheduled_batch=ScheduledBatch(
+            node_name=NODE, graph_walk="w",
+            request_to_worker_graph={r: 0 for r in [1, 2]},
+            request_walks={1: "w", 2: "w"},
+            row_lens={1: 4, 2: 4},
+        ),
+        node_batch=ExecutingBatch(
+            node_name=NODE,
+            per_request_input_tensors={r: {} for r in [1, 2]},
+            per_request_info={r: object() for r in [1, 2]},
+            per_request_input_metadata={r: None for r in [1, 2]},
+            final_stream_rids={1, 2},
+            partition_done_rids={1, 2},
+            step_context=StepContext(request_ids=(1, 2), graph_walk="w", slot=0, capture=False),
+        ),
+        consumed_edges={("tok", NODE)},
+        continuing_rids={1, 2},
+        partition="p",
+        is_new_iter=True,
+        is_same_node=True,
+        consumed_streaming_edges=prep.consumed_streaming_edges,
+        spec_id=prep.spec_id,
+    )
+    w = make_worker(streams=streams, graph_runtime=runtime)
+    # Prime the walk-grouping cache before threading so discard_rid must invalidate it.
+    assert spec.scheduled_batch.rids_by_walk() == {"w": [1, 2]}
+    # Rid 1 goes first and has no output from batch N; only rid 2 continues.
+    w.speculator.thread_outputs(spec, {2: {"tok": ["t"]}})
+
+    assert spec.dropped == {1}
+    assert spec.continuing_rids == {2}
+    assert spec.node_batch.request_ids == [2]
+    for table in (
+        spec.node_batch.per_request_input_tensors,
+        spec.node_batch.per_request_info,
+        spec.node_batch.per_request_info_wrapped,
+        spec.node_batch.per_request_input_metadata,
+        spec.scheduled_batch.request_to_worker_graph,
+        spec.scheduled_batch.request_walks,
+        spec.scheduled_batch.row_lens,
+    ):
+        assert set(table) == {2}
+    assert spec.scheduled_batch.rids_by_walk() == {"w": [2]}
+    assert spec.node_batch.final_stream_rids == {2}
+    assert spec.node_batch.partition_done_rids == {2}
+    assert runtime.commits == [] and streams.returned == set()
+    assert set(spec.consumed_streaming_edges) == {1, 2}
+
+    w.speculator.settle(spec, True, spec.dropped)
+    assert not streams.unsettled()
+    assert runtime.commits == [(SPEC_ID, True, [1], [2])]
+    assert streams.returned == {id(se) for se in runtime.spec_held[1]}
+    assert streams.held == {id(se) for se in runtime.spec_held[2]}
+    assert spec.consumed_streaming_edges == {} and spec.spec_id == 0
 
 
 def test_the_ledger_catches_a_chunk_handed_back_while_held():

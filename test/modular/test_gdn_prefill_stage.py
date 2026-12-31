@@ -15,7 +15,7 @@ from mstar.engine.resources.linear_attn.wrappers import (
     GDNPrefillWrapper,
 )
 from mstar.engine.resources.recurrent import DeltaNetGeometry
-from mstar.platforms import current_platform
+from mstar.platforms import CudaPlatform, current_platform
 from mstar.utils.causal_conv1d import PAD_SLOT_ID
 
 _CUDA = torch.device("cuda")
@@ -143,6 +143,8 @@ def test_the_qk_normalize_compiles_once_for_every_token_count(monkeypatch):
     real_compile = torch.compile
     # ``compiled`` itself, on a backend that records what it was given
     monkeypatch.setattr(torch, "compile", lambda fn, options=None, **kw: real_compile(fn, backend=record, **kw))
+    # with a GPU, since a process without one runs the helper uncompiled
+    monkeypatch.setattr(platform_compile, "current_platform", CudaPlatform())
     plan = SimpleNamespace(qk_l2norm_in_kernel=False, takes_strided_inputs=True, run=lambda q, *rest: q)
     manager = gdn.GDNManager.__new__(gdn.GDNManager)
     manager.config = SimpleNamespace(qk_l2norm=True)

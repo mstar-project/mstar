@@ -107,7 +107,26 @@ def test_deployment_starts(name, overrides, tmp_path):
     validate_deployment(model, cfg, str(path))
     assert model.config.dsa_long_context == (LONG in overrides)
     if LONG in overrides:
+        from mstar.engine.resources.dsa.prefill import PREFILL_CHUNK_TOKENS
+        from mstar.engine.state.adapters import LATENT, storage_of
+
         assert cfg["model_kwargs"]["max_seq_len"] == cfg["max_seq_len"] > model.config.index_topk
+        assert model.config.max_seq_len == cfg["max_seq_len"]
+        assert "max_batch_tokens" not in cfg
+        assert cfg["resources"]["index_keys"] == {"shard_prefill": True}
+        (policy,) = model.get_chunking_policies()["LLM"]
+        assert policy.max_batch_tokens == PREFILL_CHUNK_TOKENS
+        if "prefill_token_buckets" in cfg:
+            ladders = cfg["prefill_token_buckets"]["LLM"]["prefill"]
+            assert max(n for ladder in ladders.values() for n in ladder) <= PREFILL_CHUNK_TOKENS
+        if GREEDY in overrides:
+            declared = {each.name: each for each in model.declare_state()}
+            kv = KV_KEY[cfg["model"]]
+            assert storage_of(declared[kv]) is LATENT
+            assert declared["index_keys"].verify_span == declared[kv].verify_span == (
+                model.config.mtp_num_draft_tokens + 1
+            )
+            assert model.config.num_hidden_layers in declared["index_keys"].layers
     assert (model.config.mtp_num_draft_tokens > 0) == (GREEDY in overrides)
 
 

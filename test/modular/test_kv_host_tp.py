@@ -349,8 +349,17 @@ def test_pages_a_full_host_has_no_room_for_leave_the_queue_on_every_rank():
     ranks.serve("a", _chat(1, pages=30))
     ranks.leader.order_host_copies()
     ranks.send()
-
     assert sum(len(write.keys) for write in ranks.leader._host_writes._in_flight) == 8
+    assert len(ranks.leader._host_writes.queued) == 22, "the copies under way could make room"
+    ranks.assert_alike()
+    for kv in ranks.ranks:
+        ranks.copy(kv)
+    ranks.leader.order_host_copies()
+    assert not ranks.leader._host_writes.backlog
+    assert not ranks._sender.owes_moves(), "the followers get a message each step the pages wait"
+
+    ranks.copy_all()
+
     assert not ranks.leader._host_writes.queued
     ranks.assert_alike()
 
@@ -364,6 +373,71 @@ def test_a_rank_whose_copy_to_the_host_fails_stops():
 
     with pytest.raises(SystemExit, match="Copying 4 cached pages to the host failed"):
         ranks.copy(ranks.leader)
+
+
+def test_a_rank_whose_copy_back_from_the_host_fails_stops():
+    ranks = _Ranks()
+    ranks.serve("a", _chat(1))
+    ranks.copy_all()
+    for kv in ranks.ranks:
+        kv._evict(24)
+        _ingest(kv, "b", _chat(1) + [7])
+    ranks.leader._cpu_pool.fetch = lambda *args: 1 / 0
+
+    with pytest.raises(SystemExit, match="copying 4 cached pages back from the host failed"):
+        ranks.ready("b")
+
+
+def test_a_chat_cancelled_while_a_late_follower_copies_it_back_leaves_the_ranks_the_same_pages():
+    """Rank 0's copies have landed and been filed before the follower's have moved a byte."""
+    ranks = _Ranks()
+    ranks.serve("a", _chat(1))
+    ranks.copy_all()
+    for kv in ranks.ranks:
+        kv._evict(24)
+        _ingest(kv, "b", _chat(1) + [7])
+    assert not ranks.ready("b")
+    ranks.send()
+    assert [len(kv._host_copies) for kv in ranks.ranks] == [1, 1]
+    for kv in ranks.ranks:
+        kv.remove_request("b")
+    ranks.assert_alike()
+    ranks.land(ranks.leader)
+    ranks.leader.order_host_copies()
+    assert not ranks.leader._host_copies and not ranks.follower._host_copies[0].event.done
+
+    ranks.send()
+
+    assert not ranks.follower._host_copies and ranks.follower._index.num_pages() == 4
+    ranks.assert_alike()
+    ranks.serve("c", _chat(1) + [8])
+    ranks.assert_alike()
+
+
+@pytest.mark.parametrize("move", ["FILE", "ARRIVE"])
+def test_a_follower_with_fewer_copies_than_rank_0_files_stops(move):
+    """Rank 0's count says how many of a rank's oldest copies to file, and a rank with none has filed none."""
+    ranks = _Ranks()
+    ranks.serve("a", _chat(1))
+    if move == "FILE":
+        ranks.leader.order_host_copies()
+        ranks.send()
+        ranks.copy(ranks.leader)
+        ranks.follower._host_writes._in_flight.clear()
+    else:
+        ranks.copy_all()
+        for kv in ranks.ranks:
+            kv._evict(24)
+            _ingest(kv, "b", _chat(1) + [7])
+        assert not ranks.ready("b")
+        ranks.send()
+        ranks.follower._host_copies.clear()
+    ranks.land(ranks.leader)
+    ranks.leader.order_host_copies()
+
+    with pytest.raises(SystemExit, match=f"rank 0's {move} counts 1 copies between the device and the host, and this "
+                                         "rank's 0"):
+        ranks.send()
 
 
 def test_a_follower_whose_queue_differs_from_rank_0s_stops():

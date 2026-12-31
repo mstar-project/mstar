@@ -167,11 +167,12 @@ class WriteAddressing:
         slot_buffer.zero_prefix = 0
         return state
 
-    def forget(self, slot: int, label: tuple[str, int]) -> None:
-        """Forget what the slot's buffer holds, so the next step stages it again. Called when a graph writes it."""
-        self._staged.pop((slot, label), None)
-        if (slot_buffer := self._buffers.get((slot, label))) is not None:
-            slot_buffer.zero_prefix = 0
+    def forget(self, slot: int) -> None:
+        """Forget what the slot's buffers hold, so the next step stages them again. Called when a graph writes them."""
+        for key, slot_buffer in self._buffers.items():
+            if key[0] == slot:
+                self._staged.pop(key, None)
+                slot_buffer.zero_prefix = 0
 
 
 def _locate(out: KVPlanOutput, page_size: int) -> tuple[Sequence[int], Sequence[int]]:

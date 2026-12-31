@@ -1119,7 +1119,9 @@ class PrefixCache:
                     continue
                 if stream.lease is not None and stream.stored_len:
                     whole, end = divmod(stream.stored_len, self._config.tokens_per_page)
-                    self._kv_cache.copy_slots(stream.lease.image_page, stream.page_indices[whole], end)
+                    page = stream.page_indices[whole]
+                    self._kv_cache.copy_slots(stream.lease.image_page, page, end)
+                    self._kv_cache.clear_end(page, end)
                 # no walk writes the cached image end, so releasing it also shrinks the allotment
                 self.drop_lease(rid, stream, refund=False)
                 self._pool.recount(rid)

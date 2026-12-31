@@ -8,6 +8,7 @@ it re-derives the answer from the AST rather than trusting the next sweep.
 """
 import ast
 import dataclasses
+import functools
 import pathlib
 import sys
 from collections import Counter
@@ -17,6 +18,17 @@ sys.path.insert(0, ".")
 import mstar.communication.wire_types  # noqa: F401  (imports the wire dataclasses)
 
 ROOT = pathlib.Path("mstar")
+
+
+@functools.cache
+def _trees() -> dict[pathlib.Path, ast.Module]:
+    """Every module of ``mstar`` parsed, but the in-tree model test dirs: they are not part of this suite and some are
+    already stale (mstar/model/cosmos3/tests/* still pass sampling_config= to CurrentForwardPassInfo, dropped in
+    #228)."""
+    return {
+        path: ast.parse(path.read_text(), filename=str(path))
+        for path in ROOT.rglob("*.py") if "/tests/" not in path.as_posix()
+    }
 
 
 def _known_dataclasses() -> dict[str, set[str]]:
@@ -40,14 +52,7 @@ def _known_dataclasses() -> dict[str, set[str]]:
 
 
 def test_no_call_passes_a_keyword_its_dataclass_does_not_have():
-    known = _known_dataclasses()
-    # In-tree model test dirs are not part of this suite and some are
-    # already stale (mstar/model/cosmos3/tests/* still pass
-    # sampling_config= to CurrentForwardPassInfo, dropped in #228).
-    trees = {
-        path: ast.parse(path.read_text(), filename=str(path))
-        for path in ROOT.rglob("*.py") if "/tests/" not in path.as_posix()
-    }
+    known, trees = _known_dataclasses(), _trees()
     # A name two classes share resolves to neither, as the state contract's Sampler and Window do.
     defined = Counter(
         node.name for tree in trees.values() for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
@@ -120,10 +125,7 @@ def test_no_call_on_a_rid_seam_passes_a_keyword_the_method_lacks():
     """
     seams = _seam_params()
     bad = []
-    for path in ROOT.rglob("*.py"):
-        if "/tests/" in path.as_posix():
-            continue  # in-tree model test dirs; see the check above
-        tree = ast.parse(path.read_text(), filename=str(path))
+    for path, tree in _trees().items():
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Attribute)):

@@ -1,9 +1,11 @@
-"""The mHC kernels in ``fused_decode``, and a whole decoder layer on the fused kernels, against
-the torch reference on CUDA. The KDA kernels' own parity tests are in test_kda_triton.py."""
+"""The mHC, Sinkhorn and SwiGLU kernels in ``fused_decode`` / ``sinkhorn_kernel``, and a whole
+decoder layer on the fused kernels, against the torch reference on CUDA. The KDA kernels' own
+parity tests are in test_kda_triton.py."""
 import contextlib
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from mstar.engine.resources.linear_attn.kda import KDAPlan
 from mstar.engine.resources.linear_attn.kda_torch import TorchKDAKernels
@@ -26,7 +28,15 @@ from mstar.model.components.norm import RMSNorm
 from mstar.model.glm5_next import fused_decode
 from mstar.model.glm5_next.components.decoder_layer import Glm5NextDecoderLayer
 from mstar.model.glm5_next.config import Glm5NextModelConfig
-from mstar.model.glm5_next.mhc import Glm5NextHyperConnection, update_streams
+from mstar.model.glm5_next.mhc import (
+    Glm5NextHyperConnection,
+    sinkhorn_normalize,
+    update_streams,
+)
+from mstar.model.glm5_next.sinkhorn_kernel import (
+    fused_sinkhorn_available,
+    sinkhorn_normalize_fused,
+)
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and fused_decode._HAS_TRITON),
@@ -141,6 +151,33 @@ def _site(hidden, hc):
     _randomize(site, 1)
     site.finalize_weights()
     return site
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 4, 4), (2, 3, 4, 4), (17, 4, 4), (256, 4, 4)])
+def test_sinkhorn_fused_matches_reference(shape):
+    torch.manual_seed(0)
+    m = torch.softmax(torch.randn(*shape, device="cuda", dtype=torch.float32), dim=-1) + 1e-6
+    before = m.clone()
+    assert fused_sinkhorn_available(m)
+    ref = sinkhorn_normalize(m, 20, 1e-6)
+    fused = sinkhorn_normalize_fused(m, 20, 1e-6)
+    torch.testing.assert_close(fused, ref, rtol=1e-5, atol=1e-6)
+    # Sinkhorn ends on a column step, so the columns sum to 1
+    col_sums = fused.sum(dim=-2)
+    torch.testing.assert_close(col_sums, torch.ones_like(col_sums), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(m, before)  # functional, like the reference
+
+
+@pytest.mark.parametrize("tokens", [1, 7, 300])
+@pytest.mark.parametrize("inter", [256, 1536])
+def test_swiglu_matches_torch(tokens, inter):
+    torch.manual_seed(tokens + inter)
+    # past the clamp both ways, and deep in silu's tails
+    gate_up = (torch.randn(tokens, 2 * inter, device="cuda") * 8).to(torch.bfloat16)
+    gate_up[0, :4] = torch.tensor([-100.0, -30.0, 30.0, 0.0])
+    gate, up = gate_up.split(inter, dim=-1)
+    ref = F.silu(gate.clamp(max=10.0)) * up.clamp(min=-10.0, max=10.0)
+    assert torch.equal(fused_decode.swiglu(gate_up, 10.0), ref)
 
 
 # past fused_decode._PREFILL_TOKENS at GLM-5.3's width the site takes the prefill kernels
