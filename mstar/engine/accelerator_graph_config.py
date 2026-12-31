@@ -308,14 +308,31 @@ def check_token_ladder(where: str, ladder: Any) -> None:
         )
 
 
-def _trim(ladder: list[int], tokens: int | None, at_least: int = 0) -> list[int]:
-    """``ladder`` up to its first rung that holds ``tokens`` and ``at_least``."""
+def trim_ladder(ladder: list[int], most: int | None, at_least: int = 0) -> list[int]:
+    """``ladder`` up to its first rung that holds ``most`` and ``at_least``, all of it where ``most`` is None."""
     rungs = sorted(ladder)
-    if tokens is None:
+    if most is None:
         return rungs
-    bound = max(tokens, at_least)
+    bound = max(most, at_least)
     held = next((i for i, n in enumerate(rungs) if n >= bound), len(rungs) - 1)
     return rungs[:held + 1]
+
+
+def apply_batch_ladders(
+    node: str, configs: list[AcceleratorGraphConfig], max_requests: int | None,
+    batch_sizes: Callable[[AcceleratorGraphConfig], list[int]],
+) -> None:
+    """End each capture's ``batch_sizes`` at the first that holds ``max_requests``, the most requests ``node`` can run
+    at once: a step has a row per request, so none would replay at a larger size. None keeps them all."""
+    for config in configs:
+        sizes = batch_sizes(config)
+        kept = trim_ladder(sizes, max_requests)
+        if dropped := sorted(set(sizes) - set(kept)):
+            config.capture_batch_sizes = kept
+            logger.info(
+                "%s/%s: drops batch sizes %s, past the first that holds the %d requests it runs at most",
+                node, config.capture_graph_walk, dropped, max_requests,
+            )
 
 
 def apply_token_ladders(
@@ -370,7 +387,7 @@ def apply_token_ladders(
         bound = None if None in bounds else max(bounds)
         trimmed, top, dropped = {}, 0, []
         for k, rungs in sorted(config.capture_token_lengths.items()):
-            trimmed[k] = _trim(rungs, bound, top)
+            trimmed[k] = trim_ladder(rungs, bound, top)
             top = max(trimmed[k], default=top)
             dropped += sorted(set(rungs) - set(trimmed[k]))
         if dropped:

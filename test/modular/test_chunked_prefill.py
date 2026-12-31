@@ -922,7 +922,8 @@ def test_a_models_own_ladder_stops_at_the_step_budget_too():
 def test_a_mixed_ladder_keeps_the_rung_a_prompt_beside_decode_rows_runs_past_the_budget():
     """Where a mixed step's decode rows leave a prompt less than
     ``min_chunk_tokens`` of the budget, the prompt still runs that many beside
-    them: 127 decode rows and a 2048-token chunk replay at 2176, which stays.
+    them: 127 decode rows and a 2048-token chunk replay at 2176, which stays, as
+    does 4096 for the widest decode batch, whose 511 rows pass 2176.
     So does a chunk of the default floor on a node that cuts at 2048 tokens. Cut
     anywhere, no such step passes the budget, so 2176 is dropped. A
     ``prefill_text`` step carries no decode rows, so its ladder drops it too."""
@@ -931,7 +932,7 @@ def test_a_mixed_ladder_keeps_the_rung_a_prompt_beside_decode_rows_runs_past_the
 
     walks, combined = {"prefill_text", "decode"}, {("LLM", "prefill_text"): "mixed", ("LLM", "decode"): "mixed"}
     llm = LLMSubmodule(None, SimpleNamespace(stop_token_ids=(1,)))
-    rows = llm.MIXED_CAPTURE_BATCH_SIZES[-1]
+    rows = 128
 
     def buckets(min_chunk_tokens, align=1):
         engine = _configured_engine({"min_chunk_tokens": min_chunk_tokens}, {
@@ -950,7 +951,7 @@ def test_a_mixed_ladder_keeps_the_rung_a_prompt_beside_decode_rows_runs_past_the
         )
 
     assert buckets(128) == (2048, [1024, 2048], [1024, 2048])
-    assert buckets(2048) == buckets(128, align=2048) == (2175, [1024, 2048, 2176], [1024, 2048])
+    assert buckets(2048) == buckets(128, align=2048) == (2175, [1024, 2048, 2176, 4096], [1024, 2048])
 
 
 def test_a_walk_with_no_token_ladder_to_set_is_refused():

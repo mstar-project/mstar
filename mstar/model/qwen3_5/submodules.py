@@ -86,33 +86,27 @@ class LLMSubmodule(SampledTokenDecoder):
     PREFILL_TOKEN_BUCKETS = [
         32, 64, 128, 256, 512, 1024, 1152, 1280, 1536, 1792, 2048, 2176, 4096, 8192,
     ]
-    # Capture rows and a replay's padding rows address the pool's sink and
-    # hold no slot, so these buckets do not size `gdn_state.max_slots`; that is
-    # set by the concurrency a deployment wants (see configs/qwen3_5_*.yaml).
-    # The ladder runs to 128 because the largest bucket is also the scheduler's
-    # cap on rows per decode step: with 32 as the top, 64 requests in flight
-    # ran as two alternating batches of 32 and each paid the whole per-step
-    # host cost. A step above 32 rows pads to the next bucket.
+    # `gdn_state.max_slots` decides how much of the ladder is captured: it ends
+    # at the first size that holds the requests with a slot. The largest bucket
+    # is also the scheduler's cap on rows per decode step, so past that a request
+    # waits until another finishes. A step above 32 rows pads to the next bucket.
     # MSTAR_DECODE_BUCKETS="1,2,4,8,16,32" narrows the ladder for every model
     # that reads it (less graph memory, or the pre-#258 ladder for an A/B);
     # MSTAR_QWEN35_DECODE_BUCKETS overrides it for this model alone.
     DECODE_CAPTURE_BATCH_SIZES = [
         int(x) for x in (
             os.environ.get("MSTAR_QWEN35_DECODE_BUCKETS")
-            or os.environ.get("MSTAR_DECODE_BUCKETS", "1,2,4,8,16,32,48,64,96,128")
+            or os.environ.get("MSTAR_DECODE_BUCKETS", "1,2,4,8,16,32,48,64,96,128,160,192,256,384,512")
         ).split(",")
     ]
     # A mixed step captures only the ladder's powers of two and one slack
-    # bucket, a decode batch's width above the default budget (2176): where a
-    # step's decode rows leave its prompt less than `min_chunk_tokens` of the
-    # budget, the prompt still runs that many, so the step passes the budget by
-    # up to its decode rows. At the default 128-token floor no step does.
+    # bucket, 128 decode rows above the default budget (2176): where a step's
+    # decode rows leave its prompt less than `min_chunk_tokens` of the budget,
+    # the prompt still runs that many, so the step passes the budget by up to
+    # its decode rows. At the default 128-token floor no step does.
     # Every (rows, tokens) pair here is one more recompile of the forward all
-    # these captures share, and past Dynamo's limit the buckets compiled last
-    # run uncompiled inside their graphs. The slack reads the
-    # scaffold's budget and MIXED_CAPTURE_BATCH_SIZES by name (an inherited name
-    # isn't in scope in a class body), so a class that sets its own sets this too.
-    MIXED_SLACK_TOKENS = SampledTokenDecoder.MAX_BATCH_TOKENS + SampledTokenDecoder.MIXED_CAPTURE_BATCH_SIZES[-1]
+    # these captures share.
+    MIXED_SLACK_TOKENS = SampledTokenDecoder.MAX_BATCH_TOKENS + 128
     MIXED_TOKEN_BUCKETS = _mixed_token_buckets(PREFILL_TOKEN_BUCKETS, MIXED_SLACK_TOKENS)
 
     def __init__(

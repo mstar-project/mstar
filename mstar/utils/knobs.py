@@ -23,6 +23,7 @@ KNOBS: dict[str, str] = {
     "compile_deterministic": "MSTAR_COMPILE_DETERMINISTIC",
     "idle_hold": "MSTAR_IDLE_HOLD",
     "resident_planning": "MSTAR_RESIDENT_PLANNING",
+    "decode_step_requests": "MSTAR_DECODE_STEP_REQUESTS",
 }
 
 # this process's ``knobs:`` block, as strings in the env vars' format
@@ -53,6 +54,8 @@ def check(settings: Mapping[str, object] | None) -> dict[str, str]:
             out[key] = _resident_planning_value(value)
         elif key == "step_threads":
             out[key] = _step_threads_value(value)
+        elif key == "decode_step_requests":
+            out[key] = _decode_step_requests_value(value)
         elif isinstance(value, bool):
             out[key] = "1" if value else "0"
         elif isinstance(value, int):
@@ -62,6 +65,12 @@ def check(settings: Mapping[str, object] | None) -> dict[str, str]:
                 f"`knobs: {key}` must be a bool or an integer, got {value!r}"
             )
     return out
+
+
+def _decode_step_requests_value(value: object) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return str(value)
+    raise ValueError(f"`knobs: decode_step_requests` must be a positive integer, got {value!r}")
 
 
 def _step_threads_value(value: object) -> str:
@@ -142,6 +151,18 @@ def sampler_slots() -> int:
     (see ``sampler_ingraph_scatter``), so the most requests admitted at once
     on its node."""
     return int(_setting("sampler_slots", "4096"))
+
+
+def decode_step_requests() -> int:
+    """``decode_step_requests`` / ``MSTAR_DECODE_STEP_REQUESTS`` (default 256):
+    the requests a decode step of a `SampledTokenDecoder` has to hold. Its
+    batch sizes end at the first that does, or at 128 with a drafter. With 512
+    chats on Qwen3-8B, steps of 512 write 1.1x the tokens a second of steps of
+    256 while the KV pool has room, and 0.92x once it's full."""
+    value = _setting("decode_step_requests", "256")
+    if not value.isdecimal() or int(value) == 0:
+        raise ValueError(f"MSTAR_DECODE_STEP_REQUESTS must be a positive integer, got {value!r}")
+    return int(value)
 
 
 def ingraph_decode_rope() -> bool:

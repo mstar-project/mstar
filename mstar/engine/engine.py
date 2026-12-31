@@ -722,6 +722,7 @@ class Engine:
         device_capability: DeviceCapability | None = None,
         side_stream_nodes: Collection[str] = (),
         state_setup: StateSetup | None = None,
+        max_concurrent_requests: int | None = None,
     ):
         assert gpu_memory_fraction is None or 0 < gpu_memory_fraction <= 1, (
             f"gpu_memory_fraction is a fraction of the device, got {gpu_memory_fraction}"
@@ -737,6 +738,8 @@ class Engine:
         # the share of the device this worker's allocations may hold once
         # capture is done, None for whatever is free
         self._gpu_memory_fraction = gpu_memory_fraction
+        # the most requests the conductor runs at once, None for no limit
+        self._max_concurrent_requests = max_concurrent_requests
         # bytes the largest step takes, None until boot has measured it, and for good without ``gpu_memory_fraction``
         self._largest_step: int | None = None
         # node -> `chunk_alignment`, filled on first ask
@@ -1091,12 +1094,12 @@ class Engine:
                                 "startup log says why)")
             elif hosted := planner.host_planned(walk):
                 problems.append(f"its captures {hosted} still plan a resource on the host")
-            if runner is None or runner.max_batch_size_for(walk) is None:
+            cap = None if runner is None else runner.max_batch_size_for(walk)
+            if cap is None:
                 problems.append("a batch past its captures runs eager, on the host's lengths")
-            elif dropped := [key for key in runner.dropped_buckets if key.graph_walk == walk]:
-                # the scheduler still admits up to the sizes configured, and a batch with no capture runs eager
-                problems.append(f"its captures {dropped} failed, so a batch of their size runs eager, on the host's "
-                                "lengths")
+            elif not runner.captures_batch(walk, cap):
+                dropped = [key for key in runner.dropped_buckets if key.graph_walk == walk]
+                problems.append(f"its captures {dropped} failed, so a batch of {cap} runs eager, on the host's lengths")
             if self._graph_runtime is not None and self._graph_runtime.schedules_tp_serially(node_name):
                 # a parallel node's next step is planned during this one only by a leader under TP async scheduling
                 # (`Speculator.can_speculate`); at lag 2 each correction would wait a commit for nothing
@@ -1368,6 +1371,7 @@ class Engine:
                 step_tokens=functools.partial(
                     self._chunking.max_step_tokens, node_name, align=self.chunk_alignment(node_name),
                 ),
+                max_requests=self._max_requests(submodule_mgmt.resources),
             )
             self._build_resident_planner(node_name, runner)
             piecewise[node_name] = self._build_piecewise_runners(
@@ -1477,6 +1481,11 @@ class Engine:
                 f"none of at load ({kept}), and it has {room / 2**20:.0f} MiB left after load; lower one of them "
                 "under the deployment's resources:, as a sized Value's max_bytes")
 
+    def _max_requests(self, resources: Mapping[str, Resource]) -> int | None:
+        """The most requests a node on ``resources`` can run at once, None for no limit."""
+        limits = [self._max_concurrent_requests, *(resource.max_requests for resource in resources.values())]
+        return min((limit for limit in limits if limit is not None), default=None)
+
     def _plan_captures(
         self, ag_runners: dict[str, AcceleratorGraphRunner],
         piecewise: dict[str, dict[str, PiecewiseAcceleratorGraphRunner]],
@@ -1536,8 +1545,9 @@ class Engine:
         )
         if free < plan.floor:
             logger.warning(
-                "CapturePlan[%s]: no room for graphs beside the largest eager step "
-                "(gpu_memory_fraction %s)", self._device, self._gpu_memory_fraction,
+                "CapturePlan[%s]: no room for graphs beside the largest eager step (gpu_memory_fraction %s), so every "
+                "step runs eagerly; a lower max_concurrent_requests or max_num_pages makes room",
+                self._device, self._gpu_memory_fraction,
             )
         for pool, costs in pools.items():
             if costs:
@@ -3456,9 +3466,8 @@ class Engine:
         """Most requests this node will take in one step, or None for no cap.
 
         Two sources: what the submodule says it can batch, and the largest
-        bucket this walk has a capture config for, captured or not — past it a
-        step runs eager at a size the capture budget never measured, so the
-        scheduler splits instead. Splitting is the scheduler's job, not the
+        batch its captures should take (``max_batch_size_for``) — past it a
+        step runs eager, so the scheduler splits instead. Splitting is the scheduler's job, not the
         engine's: the pieces then pipeline like any other batch instead of
         running back to back.
         """
