@@ -68,7 +68,7 @@ def test_a_page_only_the_index_holds_is_copied_back_from_the_host_after_eviction
     _step(kv)
     assert kv._cpu_pool.written_out == pages, "a's cached pages were not copied when a released them"
     _land(kv)
-    kv._evict(6)
+    kv.evict(6)
 
     _ingest(kv, "b", A_PROMPT + [7, 8])
     assert not _ready(kv, "b")
@@ -145,7 +145,7 @@ def test_a_page_evicted_mid_copy_is_reused_at_once_and_its_copy_files_nothing(gr
     kv = _manager(max_num_pages=16)
     if grant == "reload":
         _offloaded(kv, "x")
-        kv._evict(6)
+        kv.evict(6)
     keys = _cached(kv, "a", C_PROMPT)
     dropped = kv._cpu_pool.dropped
 
@@ -167,7 +167,7 @@ def test_a_write_that_finished_before_its_pages_were_evicted_is_filed():
     keys = _cached(kv, "a", A_PROMPT)
     # the copy has run, and no step has admitted since to land it
     kv._cpu_pool.events[-1].done = True
-    kv._evict(6)
+    kv.evict(6)
     _land(kv)
 
     assert _on_host(kv, keys) == 6, "eviction cancelled a write that had already copied its pages"
@@ -176,7 +176,7 @@ def test_a_write_that_finished_before_its_pages_were_evicted_is_filed():
 def test_a_page_evicted_while_the_copies_launch_files_nothing():
     kv = _manager()
     # another thread evicts the pages once `after_output_copy` has dropped the lock to launch the copies
-    kv._cpu_pool.write = lambda gpu_kv_cache, copies: kv._evict(len(copies.gpu))
+    kv._cpu_pool.write = lambda gpu_kv_cache, copies: kv.evict(len(copies.gpu))
     keys = _cached(kv, "a", A_PROMPT)
     _land(kv)
 
@@ -317,7 +317,7 @@ def test_a_copy_from_the_host_that_lands_is_not_copied_back():
     kv._arena.writes = None
     assert kv.offload("a") > 0
     kv._arena.writes = kv._host_writes
-    kv._evict(6)
+    kv.evict(6)
     _ingest(kv, "b", A_PROMPT + [7, 8])
     assert not _ready(kv, "b")
     _land(kv)
@@ -370,13 +370,26 @@ def test_a_full_host_evicts_cached_pages_for_a_write_and_never_an_offloaded_requ
     _offloaded(kv, "x")
     held = list(_host_pages(kv, "x"))
     keys = _cached(kv, "a", C_PROMPT)
-    assert _host_pages(kv, "x") == held and kv._host_writes.queued == {}, "the drain took x's host pages"
+    assert _host_pages(kv, "x") == held, "the drain took x's host pages"
     _land(kv)
     assert _on_host(kv, keys) == 1, "a key with no host page left was copied"
 
     other = _cached(kv, "c", list(range(900, 900 + PAGE_SIZE)))
+    assert kv._host_writes.queued == {}, "with no copy under way, the keys the host has no room for hold up the rest"
     _land(kv)
     assert _on_host(kv, keys) == 0 and _on_host(kv, other) == 1, "the write did not evict the host's cached page"
+
+
+def test_a_prompt_the_host_has_no_room_for_is_dropped_in_one_walk_up_its_chain(monkeypatch):
+    """The drain holds the manager's lock. A walk for each of a 1,000-page prompt's pages held it for 170 ms."""
+    kv = _manager(host_pages=7)
+    _offloaded(kv, "x")
+    walks, walk = [], kv._host_writes._unwritten_chain
+    monkeypatch.setattr(kv._host_writes, "_unwritten_chain", lambda key, taken: walks.append(key) or walk(key, taken))
+    keys = _cached(kv, "a", C_PROMPT)
+
+    assert kv._cpu_pool.room() == 0 and not kv._host_writes.queued
+    assert [key in keys for key in walks].count(True) == 1
 
 
 def test_a_heads_host_run_survives_a_drain_while_its_copy_is_in_flight():
@@ -386,7 +399,7 @@ def test_a_heads_host_run_survives_a_drain_while_its_copy_is_in_flight():
     assert kv.offload("a") > 0
     kv.remove_request("a")
     kv._arena.writes = kv._host_writes
-    kv._evict(6)
+    kv.evict(6)
     # `after_output_copy` needs host pages, and only a's cached prefix could give them
     _serve(kv, "c", B_PROMPT + [1, 2])
     kv._streams["c"]["main"].page_indices, pages = [], kv._streams["c"]["main"].page_indices
@@ -429,14 +442,14 @@ def test_a_key_written_again_after_a_cancelled_write_is_cancelled_by_its_next_ev
     kv = _manager(max_num_pages=16)
     keys = _cached(kv, "a", C_PROMPT)
     first = kv._cpu_pool.events[-1]
-    kv._evict(6)
+    kv.evict(6)
     _cached(kv, "b", C_PROMPT)
     assert len(kv._cpu_pool.written_out) == 12, "a key whose write was cancelled was not written again"
     first.done = True
     with kv._lock:
         kv._host_writes.land()
 
-    kv._evict(6)
+    kv.evict(6)
     _land(kv)
 
     assert _on_host(kv, keys) == 0, "the host filed pages eviction reused during their second copy"
@@ -444,10 +457,10 @@ def test_a_key_written_again_after_a_cancelled_write_is_cancelled_by_its_next_ev
 
 def test_eviction_takes_pages_still_waiting_for_their_copy_last():
     kv = _manager()
-    take, kv._cpu_pool.take = kv._cpu_pool.take, lambda n: []
+    room, kv._cpu_pool.room = kv._cpu_pool.room, lambda: 0
     # the drain finds no host page for d's keys and drops them, so no copy is coming
     uncopied = _cached(kv, "d", list(range(700, 700 + 6 * PAGE_SIZE)))
-    kv._cpu_pool.take = take
+    kv._cpu_pool.room = room
     copied = _cached(kv, "a", B_PROMPT)
     _land(kv)
     # e's write is issued and never lands, and c's is never issued
@@ -458,8 +471,8 @@ def test_eviction_takes_pages_still_waiting_for_their_copy_last():
     _serve(kv, "b", B_PROMPT + [7, 8])
     kv.remove_request("b")
 
-    kv._evict(6)
+    kv.evict(6)
     assert kv._index.pages_for(uncopied) == [], "pages with no copy coming outlived pages the host has"
-    kv._evict(6)
+    kv.evict(6)
     left = [len(kv._index.pages_for(keys)) for keys in (copied, writing, waiting)]
     assert left == [0, 6, 6], "eviction dropped pages waiting for their copy while pages the host has were left"

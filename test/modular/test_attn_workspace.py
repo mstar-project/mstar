@@ -22,6 +22,7 @@ import torch
 from mstar.engine import engine as engine_mod
 from mstar.engine.resources.attn import workspace as workspace_mod
 from mstar.engine.resources.attn import wrappers as wrappers_mod
+from mstar.engine.resources.attn.base import captured_page_capacity
 from mstar.engine.resources.attn.block_causal import FlashInferBlockCausalManager
 from mstar.engine.resources.attn.config import (
     AttentionConfig,
@@ -392,6 +393,15 @@ def _kv(**config) -> PagedKVConfig:
     ) | config)
 
 
+def test_captured_page_capacity_covers_shared_prefixes_and_dense_positions():
+    """Rows sharing cached prefix pages can name more pages than the pool holds, and a single row
+    (like Bagel writing an image at one position) can hold more pages than ``max_seq_len`` implies."""
+    shared = _kv(max_num_pages=32, page_size=16, max_seq_len=4096)
+    assert captured_page_capacity(8, 8, shared) >= 8 * 6
+    dense = _kv(max_num_pages=32, page_size=16, max_seq_len=64)
+    assert captured_page_capacity(1, 1, dense) >= 20
+
+
 @pytest.mark.parametrize("build, eager_step", [
     (lambda: FlashInferManager("kv", CPU, torch.bfloat16, _kv()),
      lambda manager: manager._eager_wrapper("main", False, slot=0)),
@@ -755,3 +765,48 @@ def test_graphs_on_one_workspace_replay_as_on_their_own():
         for graph in graphs:
             graph.replay()
     assert all(torch.equal(out, expected) for out, expected in zip(outs, want, strict=True))
+
+
+def _shared_decode(rows: int, shared: int, page_size: int = 16) -> StepContext:
+    from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs, PagedIndptrs, SequenceView
+
+    rids = tuple(f"r{i}" for i in range(rows))
+    pages = list(range(1, shared + 1))
+    views = [
+        SequenceView(request_id=rid, label="main", page_idxs=pages, length=shared * page_size, to_compute=1)
+        for rid in rids
+    ]
+    indptrs = PagedIndptrs(
+        qo_indptr=torch.arange(rows + 1, dtype=torch.int32),
+        paged_kv_indptr=torch.arange(rows + 1, dtype=torch.int32) * shared,
+        paged_kv_indices=torch.tensor(pages * rows, dtype=torch.int32),
+        paged_kv_last_page_len=torch.full((rows,), page_size, dtype=torch.int32),
+    )
+    ctx = StepContext(
+        request_ids=rids, graph_walk="decode", slot=0, capture=False,
+        slot_lease=SlotLease(slot=0, bucket=BucketKey(graph_walk="decode", bs=rows, num_tokens=rows)),
+    )
+    ctx.plan_results = {"kv": KVPlanOutputs({"main": KVPlanOutput(cpu_indptrs=indptrs, views=views)})}
+    return ctx
+
+
+@needs_flashinfer_gpu
+def test_rows_sharing_a_prefix_plan_past_the_pool_under_a_captured_graph():
+    """Rows sharing cached prefix pages can name more pages than the pool holds, and a single row
+    (e.g. Bagel writing an image at one position) can hold more pages than ``max_seq_len`` implies."""
+    pytest.importorskip("flashinfer")
+    pool, page_size, rows, shared = 32, 16, 8, 6
+    assert rows * shared > pool
+    mgr = FlashInferManager(
+        kv_cache="kv", device=GPU, dtype=torch.bfloat16,
+        kv_config=_kv(head_dim=128, max_num_pages=pool, page_size=page_size, max_seq_len=4096),
+    )
+    mgr.plan(AttentionStep(causal=True), _shared_decode(rows, shared, page_size))
+
+    long_row = 20
+    assert long_row * page_size > 64
+    dense = FlashInferManager(
+        kv_cache="kv", device=GPU, dtype=torch.bfloat16,
+        kv_config=_kv(head_dim=128, max_num_pages=pool, page_size=page_size, max_seq_len=64),
+    )
+    dense.plan(AttentionStep(causal=True), _shared_decode(1, long_row, page_size))

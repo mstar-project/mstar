@@ -235,12 +235,28 @@ class ModelIntegrationTests(unittest.TestCase):
             torch.testing.assert_close(batched[rid]["image_embeds"][0], single["image_embeds"][0])
 
     def test_load_dtype_and_reject_a_missing_checkpoint(self):
+        # Fail before the parameter constructor allocates any storage.
+        with patch("mstar.model.command_a_plus.components.language_model.CommandAPlusForCausalLM") as constructor:
+            with self.assertRaisesRegex(FileNotFoundError, "obtain the checkpoint explicitly"):
+                self.model.get_submodule("LLM")
+            constructor.assert_not_called()
         save_file(checkpoint(self.model.config), Path(self.directory) / "model.safetensors")
         node = self.model.get_submodule("LLM", precision=NodePrecision(torch.bfloat16))
         self.assertTrue(all(p.dtype == torch.bfloat16 and not p.is_meta for p in node.parameters()))
         self.assertFalse(node.training)
         with self.assertRaisesRegex(ValueError, "local checkpoint"):
             CommandAPlusModel("unavailable/repository")
+
+    def test_metadata_download_is_pinned_and_excludes_weights(self):
+        from mstar.model.command_a_plus.assets import CHECKPOINT_REVISION, METADATA_FILES, MODEL_ID, resolve_metadata
+
+        with patch("huggingface_hub.snapshot_download", return_value="/tmp/metadata") as download:
+            self.assertEqual(resolve_metadata(MODEL_ID, "/tmp/cache"), Path("/tmp/metadata"))
+            download.assert_called_once_with(
+                repo_id=MODEL_ID, revision=CHECKPOINT_REVISION,
+                cache_dir="/tmp/cache", allow_patterns=list(METADATA_FILES),
+            )
+        self.assertFalse(any(name.endswith(".safetensors") or "*" in name for name in METADATA_FILES))
 
     def test_two_walks_construct_one_tp8_node_group(self):
         import yaml
@@ -275,6 +291,7 @@ class ModelIntegrationTests(unittest.TestCase):
         prompt = self.model.process_prompt("hello", ["text"], ["text"])
         tensors, metadata = prompt.new_input_tensors, prompt.metadata
         self.assertEqual(tensors["text_inputs"][0].tolist(), [2, 10, 11])
+        self.assertNotIn("image_inputs", tensors)
         layout = metadata["state_layout"]["kv_cache"]["main"]
         self.assertEqual([span.length for span in layout.spans], [3])
         self.assertEqual(layout.growth, (("decode_loop", 1),))
@@ -330,6 +347,7 @@ class ModelIntegrationTests(unittest.TestCase):
         ]}])
         tile = [image] * 4 + [line_break]
         self.assertEqual(result["text_inputs"][0].tolist(), [2, start, *tile * 2, end, 11, start, *tile, end])
+        self.assertEqual(result["image_inputs"], [])
         torch.testing.assert_close(result["pixel_values"], [t.to(torch.bfloat16) for t in tiles])
         (span,) = metadata["state_layout"]["kv_cache"]["main"].spans
         self.assertEqual((span.kind, span.walk, span.length), ("rows", "prefill_image", len(result["text_inputs"][0])))

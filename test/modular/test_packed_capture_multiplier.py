@@ -11,19 +11,24 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from mstar.engine.accelerator_graph_config import PackedAcceleratorGraphConfig
+from mstar.engine.accelerator_graph_config import (
+    BatchedAcceleratorGraphConfig,
+    PackedAcceleratorGraphConfig,
+    decode_rows_then_prompt,
+    distribute_tokens,
+)
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 from mstar.engine.resources import BucketKey
 from mstar.model.submodule_base import ARNodeInputs
 
 
-def _packed(multiplier: int) -> PackedAcceleratorGraphConfig:
-    return PackedAcceleratorGraphConfig(
+def _packed(multiplier: int = 1, **kw) -> PackedAcceleratorGraphConfig:
+    return PackedAcceleratorGraphConfig(**dict(
         capture_graph_walk="prefill",
         capture_token_lengths=[256, 1024],
         make_node_input=lambda n: ARNodeInputs(input_ids=torch.zeros(n, dtype=torch.long), input_seq_len=n),
         total_tokens_multiplier=multiplier,
-    )
+    ) | kw)
 
 
 def test_buckets_are_keyed_by_plan_tokens_and_rows_get_input_tokens():
@@ -61,3 +66,22 @@ def test_selection_scales_the_batch_tokens_by_the_bucket_multiplier():
     # without guidance the same request counts once
     assert runner.select_bucket("prefill", bs=1, num_tokens=300, cg_key_info=False).num_tokens == 1024
     assert runner.select_bucket("prefill", bs=1, num_tokens=200, cg_key_info=False).num_tokens == 256
+
+
+def test_a_batched_padding_row_still_declares_its_token():
+    """A batched config ignores the token argument, so its padding rows still
+    declare one token each, while a packed config hands them zero-length rows."""
+    batched = BatchedAcceleratorGraphConfig(
+        capture_graph_walk="decode",
+        single_request_inputs=ARNodeInputs(input_ids=torch.zeros(1, dtype=torch.long), input_seq_len=1),
+    )
+    assert [r.input_seq_len for r in batched.get_node_inputs(2, 0)] == [1, 1]
+    assert [r.input_seq_len for r in _packed().get_node_inputs(2, 0)] == [0, 0]
+
+
+def test_packed_token_layout_splits_decode_rows_then_prompt():
+    assert decode_rows_then_prompt(64, 4) == [1, 1, 1, 61]
+    assert decode_rows_then_prompt(4, 4) == [1, 1, 1, 1]
+    assert decode_rows_then_prompt(3, 4) == distribute_tokens(3, 4)
+    cfg = _packed(capture_graph_walk="mixed", capture_token_lengths=[64], token_layout=decode_rows_then_prompt)
+    assert [r.input_seq_len for r in cfg.get_node_inputs(4, 64)] == [1, 1, 1, 61]

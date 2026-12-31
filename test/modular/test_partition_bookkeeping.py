@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import torch
 import yaml
 from rust_runtime import Inboxes, build_runtime
-from test_conductor_input_merge import _config, _info
 from test_graph_runtime import (
     _fwd_info,
     _ingest,
@@ -22,7 +21,7 @@ import mstar.conductor.conductor as conductor_mod
 from mstar.communication.tensor_uuid import TensorUuidMinter
 from mstar.conductor.conductor import Conductor
 from mstar.conductor.request_info import PartitionDefinition, WalkStep
-from mstar.graph.base import GraphEdge, GraphNode, Loop
+from mstar.graph.base import GraphEdge, GraphNode, Loop, NodeAndGraphWalk, TensorPointerInfo
 from mstar.graph.runtime.base import RouteInput, SendInput
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import WorkerGraph
@@ -102,11 +101,30 @@ def test_token_counts_stay_with_their_partition(tmp_path):
     assert (done.partition_name, done.new_token_counts) == ("P", {"tok": 1})
 
 
+def _info(uuid, walk):
+    return TensorPointerInfo(
+        dims=[1], dtype="int64", nbytes=8, address=0, stride=[1], uuid=uuid,
+        source_session_id="s", source_entity="worker_0",
+        _source_node_name="decoder", _source_graph_walk=walk,
+    )
+
+
+def _config():
+    cfg = _sharding_config().clone_empty()
+    cfg.setup({NodeAndGraphWalk("decoder", "align"): ["worker_0"]})
+    return cfg
+
+
 def test_split_inputs_keeps_persist_order_across_walks():
     edge = GraphEdge(next_node="decoder", name="transcript", tensor_info=[
-        _info(1, "prefill_prompt"), _info(2, "decode"), _info(3, "prefill_prompt")])
-    got = Conductor._split_inputs_to_workers(None, _config(), [edge], "align")["worker_0"][0]
-    assert [x.uuid for x in got.tensor_info] == [1, 2, 3]
+        _info(1, "prefill_prompt"), _info(2, "decode"), _info(3, "decode"), _info(4, "prefill_prompt")])
+    other = GraphEdge(next_node="decoder", name="encoder_states", tensor_info=[
+        _info(5, "prefill")])
+    edges = Conductor._split_inputs_to_workers(None, _config(), [edge, other], "align")["worker_0"]
+    assert [(e.name, [x.uuid for x in e.tensor_info]) for e in edges] == [
+        ("transcript", [1, 2, 3, 4]),
+        ("encoder_states", [5]),
+    ]
 
 
 class _TwoStreamModel(StubModel):

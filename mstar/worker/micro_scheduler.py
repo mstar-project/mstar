@@ -157,7 +157,9 @@ class MicroScheduler:
         # ready set too big for one step. Taken before scanning the queues, so
         # a split batch finishes before anything new starts.
 
-        # (node, graph walk) -> ScheduledBatch
+        # (node, graph walk) -> ScheduledBatch. A dropped request is in none of
+        # its node's: its drop returns its row to the queue (`Preemption._move`),
+        # and no row is parked before its rebuild lands (`take_chain_step`).
         self.backlog: dict[tuple[str, str], ScheduledBatch] = {}
         # The worker's log of rebuilds: the scheduler offers their rows where it offers a chunk in flight
         # (`_rebuild_rows`). Shared with `Admission`, which starts them.
@@ -873,7 +875,12 @@ class MicroScheduler:
         yields to them (``backlog_splits_from``) rather than run past them.
         The chain's rows mid-prefill and the rebuilds that it took join without
         a pop. The chain's own ``pre_existing_batch_size`` rows count against a
-        token budget (``_build_step``)."""
+        token budget (``_build_step``).
+
+        A held-back row of a dropped request stays on its queue: the log offers
+        the request's rebuild, and a row parked beside it would put the request
+        in a step twice. The pick can hold such a row back, since it leaves out
+        a row of a full walk without asking whether it is ready."""
         key = chain.key
         own = set(chain.pick.continuing)
         taken = [rid for rid in chain.pick.taken if rid not in own]
@@ -881,7 +888,13 @@ class MicroScheduler:
             return None
         backlogged = self.backlog.get(key)
         parked = set() if backlogged is None else backlogged.request_to_worker_graph.keys()
-        wanted = {rid for rid in (*taken, *chain.pick.held_back) if rid not in parked}
+        wanted = {rid for rid in taken if rid not in parked}
+        if chain.pick.held_back:
+            engine = self.engine_manager.get_engine(key[0])
+            wanted.update(
+                rid for rid in chain.pick.held_back
+                if rid not in parked and engine.residency(key[0], rid) is not Residency.DROPPED
+            )
         entries = []
         if wanted:
             for spec in chain.specs:
@@ -918,6 +931,11 @@ class MicroScheduler:
         capture_group = None
         if engine.splits_by_capture_key(node, walk):
             capture_group = self._chain_capture_group(node, walk, continuing, next_iter_of)
+        capacity = engine.step_capacity(node, walk)
+        load_of = None
+        if capacity is not None:
+            fwd_info, partition = self.request_state.get_fwd_info, self.request_state.get_partition_for_node(node)
+            load_of = lambda rid: engine.step_load(node, walk, fwd_info(rid, partition))  # noqa: E731
         return StepCandidates(
             graph_walk=walk,
             continuing=continuing, own_walk=own_walk,
@@ -926,6 +944,7 @@ class MicroScheduler:
             one_walk=one_walk,
             ready=ready,
             capture_group=capture_group,
+            capacity=capacity, load_of=load_of,
             walk_caps=self._walk_caps(key),
             walk_row_caps=self._walk_row_caps(key),
             line_order=functools.partial(self._line_order, key),

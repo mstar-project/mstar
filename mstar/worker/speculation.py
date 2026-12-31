@@ -321,6 +321,24 @@ class SpeculationBuilder:
             ctx.scheduler.label_for(spec_node, request_walks) if request_walks
             else (spec_target.graph_walk, {})
         )
+        if not request_walks and label != spec_target.graph_walk:
+            # Like the TP follower, ask for the surviving walk's loop using
+            # a row of N mid-prefill. Rebuilds have no node in the runtime.
+            batch_N = pending.batch
+            target = None
+            for rid in request_ids:
+                if (
+                    rid in batch_N.request_to_worker_graph
+                    and rid in batch_N.incomplete_node_rids
+                    and rid not in rebuild_rids
+                ):
+                    target = ctx.graph_runtime.get_spec_target(pending.node_name, spec_node, label, rid)
+                    break
+            spec_target = target or SpeculationOutput(
+                node_name=spec_node,
+                graph_walk=label,
+                output_signals=tuple(self._walk_output_signals(spec_node, label, spec_target)),
+            )
         spec_batch = ScheduledBatch(
             node_name=spec_node,
             graph_walk=label,
@@ -335,9 +353,8 @@ class SpeculationBuilder:
                 walk: self._walk_output_signals(spec_node, walk, spec_target)
                 for walk in set(request_walks.values())
             },
-            # Reported by whichever step chose the target -- speculate_node on
-            # the leader, get_spec_target on a follower -- so the hot path does
-            # not cross back into the runtime once per forward pass.
+            # Carry the signals from target selection so the hot path avoids
+            # a runtime call per forward pass unless the walk collapsed above.
             output_signals=spec_target.output_signals,
             tp_seq=tp_seq,
         )
@@ -500,6 +517,8 @@ class Speculator:
         self._peek = peek
         self._max_consecutive = max_consecutive
         self._consecutive = 0
+        # Keep waiting rows reachable by StepPipeline._handle_error if build raises.
+        self.popped: ScheduledBatch | None = None
 
     def note_launched(self, speculation: Speculation) -> None:
         """A speculated step went to the GPU thread: a step that continues the
@@ -758,6 +777,7 @@ class Speculator:
         if chain.pick.room == 0 and not mid_prefill:
             # the waiting rows take the whole step, as a step of their own
             batch = self.scheduler.take_chain_step(chain)
+            self.popped = batch
             return None if batch is None else self._yield_away_speculation(batch, gave_way=True)
         if prompt_lens is not None and not self._leaves_room(chain, graph_walk, prompt_lens):
             return None
@@ -787,7 +807,16 @@ class Speculator:
                 spec_node_name == batch_N.node_name,
             ) if prompt_lens is None else [prompt_lens[r] for r in continuing],
         )
+        self.popped = fresh_batch
         laps.lap("fresh_schedule")
+
+        # The budget can drop every mid-prefill row. A step without a row of N
+        # needs its own output signals and cannot be followed as a TP speculation.
+        if not continuing and (
+            fresh_batch is None
+            or fresh_batch.request_to_worker_graph.keys().isdisjoint(batch_N.request_to_worker_graph)
+        ):
+            return None if fresh_batch is None else self._yield_away_speculation(fresh_batch, gave_way=True)
 
         if fresh_batch is not None:
             # The merge below relabels these node objects with the spec
@@ -1257,6 +1286,7 @@ class Speculator:
                 yield_away_from_target = chain_key if must_yield_away else None
                 with profiler.span("worker.schedule_yield_away"):
                     batch = self.scheduler.next_batch(exclude_target=yield_away_from_target)
+                    self.popped = batch
                 if batch is not None:
                     speculation = self._yield_away_speculation(batch)
             if speculation is not None and speculation.is_yield_away:
@@ -1265,6 +1295,7 @@ class Speculator:
                 ya_seq = self.lockstep.broadcast(speculation.node_batch)
                 speculation.tp_seq = ya_seq if ya_seq >= 0 else speculation.scheduled_batch.tp_seq
 
+        self.popped = None
         return speculation, yield_away_from_target
 
     def _yield_away_speculation(

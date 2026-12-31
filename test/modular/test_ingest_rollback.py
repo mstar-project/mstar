@@ -9,6 +9,7 @@ pytest.importorskip("torch")
 from mstar.engine.resources.runner import StepRunner  # noqa: E402
 from mstar.testing_utils.resource import StubResource  # noqa: E402
 from mstar.testing_utils.worker import make_worker
+from mstar.utils.ipc_format import ConductorMessageType
 
 
 class _Res(StubResource):
@@ -46,17 +47,36 @@ def _raise(err):
     raise err
 
 
-@pytest.mark.parametrize("raises_in", ["rebuild_room", "engine_add", "input_read"])
+@pytest.mark.parametrize("raises_in", [
+    "runtime_add", "runtime_add_after_handle", "stop_limits", "rebuild_room", "engine_add", "input_read",
+])
 def test_the_worker_fails_only_the_request_whose_ingest_raised(raises_in):
-    """A pinned allocation for the request's rebuild log, an engine that
-    refuses the request, or a read that raises as it starts (a CUDA OOM in
-    the H2D copy, say): the request fails, alone."""
-    registered, processed, reads = [], [], []
+    """A failure during registration, rebuild allocation, engine ingest or
+    the initial read fails only the incoming request."""
+    registered, processed, reads, sent, removed = [], [], [], [], []
     parked = SimpleNamespace(body=SimpleNamespace(request_id="wire"))
+    handles = {"other": 6}
+
+    def add_request(**kw):
+        if raises_in == "runtime_add":
+            raise RuntimeError("registration failed")
+        handles[kw["request_id"]] = 5
+        if raises_in == "runtime_add_after_handle":
+            raise RuntimeError("registration failed")
+        return 5
+
+    def remove_request(rid):
+        removed.append(rid)
+        del handles["wire"]
+
     w = make_worker(
+        communicator=SimpleNamespace(send=lambda to, msg: sent.append((to, msg))),
         graph_runtime=SimpleNamespace(
-            add_request=lambda **kw: 5, get_sharding_config=lambda rid: None,
-            register_stop_limits=lambda rid, info: None,
+            add_request=add_request, get_rid_handle=handles.get, get_sharding_config=lambda rid: None,
+            remove_request=remove_request,
+            register_stop_limits=lambda rid, info: (
+                _raise(RuntimeError("registration failed")) if raises_in == "stop_limits" else None
+            ),
         ),
         engine_manager=SimpleNamespace(
             engine=SimpleNamespace(publisher_nodes={}, skip_publish=lambda rid, keys: None),
@@ -78,6 +98,7 @@ def test_the_worker_fails_only_the_request_whose_ingest_raised(raises_in):
     )
     if raises_in == "rebuild_room":
         w.ingest._set_rebuildable = lambda rid, configs: _raise(RuntimeError("CUDA error: out of memory"))
+    w.lifecycle.add(6, "other")
     assert w.lifecycle.park(parked)
     w.ingest._dispatch = processed.extend
     body = SimpleNamespace(
@@ -89,8 +110,20 @@ def test_the_worker_fails_only_the_request_whose_ingest_raised(raises_in):
     )
     w.ingest._add_new_request(body)
     failed = w.lifecycle.take_failures()
-    assert registered == [5] and list(failed) == [5]
+    assert 6 in w.lifecycle.arrivals and 6 not in w.lifecycle.failed_rids
+    assert removed == ([5] if raises_in == "runtime_add_after_handle" else [])
+    assert handles == ({"other": 6} if raises_in.startswith("runtime_add") else {"other": 6, "wire": 5})
+    if raises_in.startswith("runtime_add"):
+        assert not failed
+        [(to, msg)] = sent
+        assert to == "conductor" and msg.message_type == ConductorMessageType.FAIL_REQUESTS
+        assert msg.body.errors.keys() == {"wire"}
+        error = msg.body.errors["wire"]
+    else:
+        assert not sent and list(failed) == [5]
+        error = failed[5]
+    assert registered == ([] if raises_in in ("runtime_add", "runtime_add_after_handle", "stop_limits") else [5])
     assert reads == ([5] if raises_in == "input_read" else [])  # the read itself raised
-    assert failed[5].startswith("Error in worker: internal error (error id ")
+    assert error.startswith("Error in worker: internal error (error id ")
     # messages parked before the NEW still go through (a parked REMOVE among them)
     assert processed == [parked] and "wire" not in w.lifecycle._parked

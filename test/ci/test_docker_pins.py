@@ -91,10 +91,19 @@ class DockerPinTests(unittest.TestCase):
     def test_every_pillow_requirement_has_the_same_floor(self):
         extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
         pins = {name: d for name, deps in extras.items() for d in deps if re.match(r"pillow\b", d, re.I)}
-        self.assertTrue(pins)
+        # GLM-5.3-Flash decodes uploaded images: keep Pillow in [glm] alongside the other image extras
+        self.assertIn("glm", pins)
         floors = set(pins.values())
         self.assertEqual(len(floors), 1, pins)
-        self.assertRegex(floors.pop(), r"^Pillow>=\d")
+        self.assertEqual(Requirement(floors.pop()).specifier, Requirement("Pillow>=13.0.0").specifier)
+
+    def test_glm_extra_declares_its_core_dependencies(self):
+        extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
+        glm = {Requirement(raw).name.lower() for raw in extras["glm"]}
+        self.assertLessEqual(
+            {"flashinfer-python", "huggingface-hub", "pillow", "safetensors", "transformers"},
+            glm,
+        )
 
     def test_every_flashinfer_requirement_pins_a_direct_plan_version(self):
         # captured attention wrappers call FlashInfer's planner directly only on the versions that

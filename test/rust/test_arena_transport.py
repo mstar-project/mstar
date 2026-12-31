@@ -1482,11 +1482,18 @@ class _NoRoomToGrow:
 
 @pytest.mark.parametrize("spill", ["1", "0"])
 def test_no_room_to_grow_spills_or_fails_clearly(tmp_path, monkeypatch, spill):
+    from mstar_rust import SegmentedShmArena
+
     monkeypatch.setenv("MSTAR_SHM_ARENA_SPILL", spill)
     monkeypatch.setenv("MSTAR_SHM_ARENA_FULL_TIMEOUT_S", "0.05")
     prod = _manager("w0", tmp_path)
     cons = _manager("w1", tmp_path)
-    prod._arena = _NoRoomToGrow(prod._arena, _bigger_than_dev_shm())
+    too_big = _bigger_than_dev_shm()
+    # Size the byte cap past too_big so reserve reaches /dev/shm's LowSpace check.
+    big_cap = SegmentedShmArena.create(
+        f"mstar_test_noroom_{os.getpid()}_{spill}", 4096, too_big // 4096 + 2,
+    )
+    prod._arena = _NoRoomToGrow(big_cap, too_big)
     t = torch.arange(64, dtype=torch.int64)
     infos = prod.store_and_return_tensor_info("r1", {"x": [t]})
     if spill == "0":
@@ -1646,7 +1653,7 @@ from mstar_rust import SegmentedShmArena
 
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, resource.RLIM_INFINITY))
-a = SegmentedShmArena.create(f"mstar_test_fsize_{os.getpid()}", 4096, 4)
+a = SegmentedShmArena.create(f"mstar_test_fsize_{os.getpid()}", 4096, 1024)
 failed_at, errors = time.monotonic(), []
 for _ in range(2):
     try:
@@ -1671,6 +1678,45 @@ def test_a_failed_fallocate_is_not_repeated_within_the_window():
                           check=False, capture_output=True, text=True,
                           timeout=60)
     assert proc.stdout.strip() == "ok", proc.stdout + proc.stderr
+
+
+def test_oversized_tensor_past_byte_cap_spills_to_file(tmp_path, monkeypatch):
+    """A tensor whose dedicated segment would exceed SEGMENT_MB * MAX_SEGMENTS
+    spills to a per-uuid file instead of growing past the arena byte cap."""
+    monkeypatch.setenv("MSTAR_SHM_ARENA_SPILL", "1")
+    monkeypatch.setenv("MSTAR_SHM_ARENA_SPILL_AFTER_S", "0")
+    prod = _manager("cap_p", tmp_path)  # 1 MiB x 4 = 4 MiB byte cap; seg0 uses 1 MiB
+    cons = _manager("cap_c", tmp_path)
+    cap_bytes = 4 << 20
+
+    # 3.5 MiB + 1 MiB seg0 = 4.5 MiB > 4 MiB -> spills without growing.
+    huge = torch.full((7 << 19,), 7, dtype=torch.uint8)
+    (huge_info,) = prod.store_and_return_tensor_info("r1", {"huge": [huge]})["huge"]
+    prod.register_for_send("r1", [huge_info])
+    assert huge_info.shm_segment is None and huge_info.uuid in prod._shm_files
+    assert prod._arena.num_segments == 1
+    assert prod.stats_summary()["total_bytes"] <= cap_bytes
+
+    # 1.5 MiB + 1 MiB seg0 = 2.5 MiB <= 4 MiB -> dedicated seg1; then 2 MiB spills even at 2 < 4 segments.
+    med = torch.full((3 << 19,), 3, dtype=torch.uint8)
+    extra = torch.full((2 << 20,), 5, dtype=torch.uint8)
+    infos = prod.store_and_return_tensor_info("r2", {"m": [med, extra]})["m"]
+    prod.register_for_send("r2", list(infos))
+    assert infos[0].shm_segment is not None
+    assert infos[1].shm_segment is None and infos[1].uuid in prod._shm_files
+    assert prod._arena.num_segments == 2
+    assert prod.stats_summary()["total_bytes"] <= cap_bytes
+
+    edge = GraphEdge(next_node="B", name="all", tensor_info=[huge_info, *infos])
+    cons.start_read_tensors("r1", [edge])
+    assert torch.equal(cons.tensor_store.get_tensor(huge_info.uuid), huge)
+    assert torch.equal(cons.tensor_store.get_tensor(infos[0].uuid), med)
+    assert torch.equal(cons.tensor_store.get_tensor(infos[1].uuid), extra)
+
+    for spilled in (huge_info, infos[1]):
+        path = prod._shm_files[spilled.uuid]
+        prod._cleanup_by_uuid(spilled.uuid)
+        assert not os.path.exists(path)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

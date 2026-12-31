@@ -206,13 +206,17 @@ def test_the_new_settings_reach_the_shared_spec_from_any_of_its_reads():
 
 
 def test_a_within_step_read_takes_its_ragged_backend_from_the_kernel_settings():
-    by_key = {
-        spec.resource_key: spec
-        for spec in build_specs(_av(), kernel_settings={"video_self": {"backend": RaggedAttnBackend.DENSE}})
-    }
+    settings = {"video_self": {"backend": RaggedAttnBackend.DENSE}, "audio_self": {"backend": "dense"}}
+    by_key = {spec.resource_key: spec for spec in build_specs(_av(), kernel_settings=settings)}
     assert by_key["video_self"].config.backend is RaggedAttnBackend.DENSE, "FlashInfer would pad a head dim of 72"
+    assert by_key["audio_self"].config.backend is RaggedAttnBackend.DENSE
+    assert by_key["video_text"].config.backend is RaggedAttnBackend.AUTO
     on_sdpa = build_specs([_array("a")], setup=_on_sdpa("a_read"), kernel_settings={"a_read": {"backend": "dense"}})
     assert on_sdpa == [], "SDPA builds no resource, so the setting goes nowhere"
+    with pytest.raises(
+        ValueError, match=r"Array 'a': kernel_settings\['a_read'\]: 'fa9' is not a valid RaggedAttnBackend",
+    ):
+        build_specs([_array("a")], kernel_settings={"a_read": {"backend": "fa9"}})
 
 
 @pytest.mark.parametrize("array, cause", [

@@ -1,6 +1,5 @@
-"""Inkling 2's routed experts with NVFP4 or MXFP8 weights, computed the way the checkpoint requires, in PyTorch: the
-oracle the GPU path (`mstar.model.inkling2.ops.experts`) is tested against. The recipe is in
-`mstar.model.inkling2.ops.nvfp4_mxfp8`'s docstring.
+"""Routed experts with NVFP4 or MXFP8 weights, computed the way the checkpoint requires, in PyTorch: the oracle the GPU
+path (`mstar.utils.block_scaled_moe`) is tested against. The recipe is in its `nvfp4_mxfp8`'s docstring.
 
 Weights here are in the checkpoint's layout: ``w13`` rows interleave gate and up (row ``2 * i`` is gate row ``i``),
 block scales are row-major. `checkpoint_layout` undoes `nvfp4_mxfp8.expert_layout`.
