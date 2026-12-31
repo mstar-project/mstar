@@ -19,6 +19,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from _gloo_pool import run_gloo
 from flashinfer_reference import reference_attention, reference_flashinfer
 
 from mstar.distributed import communication
@@ -62,19 +63,6 @@ def _group(rank: int, world: int) -> CommGroup:
     return group
 
 
-def _run(fn, world, store_path, *args):
-    mp.spawn(_entry, args=(fn, world, str(store_path), args), nprocs=world)
-
-
-def _entry(rank, fn, world, store_path, args):
-    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=world)
-    torch.set_num_threads(1)
-    try:
-        fn(rank, world, *args)
-    finally:
-        dist.destroy_process_group()
-
-
 def _layout(batched: bool) -> tuple[int, int]:
     """``(seq_dim, head_dim)``."""
     return (1, 2) if batched else (0, 1)
@@ -105,8 +93,8 @@ def _exchanges(rank, world, total, batched, negative):
 @pytest.mark.parametrize(
     "world,total", [(2, 6), (2, 7), (3, 9), (3, 11)], ids=["2-even", "2-uneven", "3-even", "3-uneven"],
 )
-def test_all_to_all_exchanges(tmp_path, world, total, batched, negative):
-    _run(_exchanges, world, tmp_path / "store", total, batched, negative)
+def test_all_to_all_exchanges(world, total, batched, negative):
+    run_gloo(_exchanges, world, total, batched, negative)
 
 
 def _several_at_once(rank, world, total, batched):
@@ -123,8 +111,8 @@ def _several_at_once(rank, world, total, batched):
 
 @pytest.mark.parametrize("batched", [False, True], ids=["SHD", "BSHD"])
 @pytest.mark.parametrize("world,total", [(2, 6), (3, 11)], ids=["2-even", "3-uneven"])
-def test_all_to_all_of_several_tensors_matches_one_at_a_time(tmp_path, world, total, batched):
-    _run(_several_at_once, world, tmp_path / "store", total, batched)
+def test_all_to_all_of_several_tensors_matches_one_at_a_time(world, total, batched):
+    run_gloo(_several_at_once, world, total, batched)
 
 
 def _sharded_keys(rank, world, total):
@@ -141,8 +129,8 @@ def _sharded_keys(rank, world, total):
 
 
 @pytest.mark.parametrize("world,total", [(1, 7), (2, 7), (3, 11)], ids=["1", "2-uneven", "3-uneven"])
-def test_gather_merge_of_sharded_keys_matches_one_rank(tmp_path, world, total):
-    _run(_sharded_keys, world, tmp_path / "store", total)
+def test_gather_merge_of_sharded_keys_matches_one_rank(world, total):
+    run_gloo(_sharded_keys, world, total)
 
 
 def _bf16_partials(rank, world):
@@ -153,9 +141,9 @@ def _bf16_partials(rank, world):
     assert torch.equal(gather_merge(_group(rank, world), *parts[rank]), want.to(torch.bfloat16))
 
 
-def test_gather_merge_of_bf16_partials_is_the_fp32_merge_bit_for_bit(tmp_path):
+def test_gather_merge_of_bf16_partials_is_the_fp32_merge_bit_for_bit():
     """The out travels at its own width and the lse in fp32, one byte tensor viewed back per dtype."""
-    _run(_bf16_partials, 2, tmp_path / "store")
+    run_gloo(_bf16_partials, 2)
 
 
 # --- the sequence shard's exchanges -------------------------------------------------------------
@@ -228,8 +216,8 @@ def _split_exchanges(rank, world, total, rows):
 @pytest.mark.parametrize(
     "world,total", [(2, 7), (3, 11), (2, 6)], ids=["2-uneven", "3-uneven", "2-even"],
 )
-def test_sequence_shard_exchanges_match_one_rank(tmp_path, world, total, rows):
-    _run(_split_exchanges, world, tmp_path / "store", total, rows)
+def test_sequence_shard_exchanges_match_one_rank(world, total, rows):
+    run_gloo(_split_exchanges, world, total, rows)
 
 
 def _striped(rank, world):
@@ -258,8 +246,8 @@ def _striped(rank, world):
 
 
 @pytest.mark.parametrize("world", [2, 3])
-def test_a_striped_step_gives_each_rank_the_tokens_it_stores(tmp_path, world):
-    _run(_striped, world, tmp_path / "store")
+def test_a_striped_step_gives_each_rank_the_tokens_it_stores(world):
+    run_gloo(_striped, world)
 
 
 def _rows_to_peers(rank, world):
@@ -279,8 +267,8 @@ def _rows_to_peers(rank, world):
         assert torch.equal(got, torch.full((back[(r - i) % p], 3), float(members[(r - i) % p])))
 
 
-def test_all_to_all_rows_counts_are_group_relative(tmp_path):
-    _run(_rows_to_peers, 4, tmp_path / "store")
+def test_all_to_all_rows_counts_are_group_relative():
+    run_gloo(_rows_to_peers, 4)
 
 
 # --- a recurrent layer's exchanges ----------------------------------------------------------------
@@ -332,8 +320,8 @@ def _halo(rank, world, spans):
     (3, [7, 1, 2, 9]),
     (3, [1, 5, 1]),
 ], ids=["2", "3-a-row-on-rank-0-and-short-pieces", "3-a-window-over-three-ranks"])
-def test_conv_halo_gives_each_rank_the_windows_of_the_whole_rows(tmp_path, world, spans):
-    _run(_halo, world, tmp_path / "store", spans)
+def test_conv_halo_gives_each_rank_the_windows_of_the_whole_rows(world, spans):
+    run_gloo(_halo, world, spans)
 
 
 def test_conv_halo_indexes_on_the_device_its_tokens_are_on():
@@ -426,8 +414,8 @@ def _hand_off(rank, world, spans, per_key):
     (2, [2, 4, 6]),
     (3, [2, 12, 2]),
 ], ids=["2", "2-a-row-ends-on-a-bound", "3-a-rank-holds-a-middle-piece"])
-def test_state_passing_hands_each_row_on_as_one_rank_runs_it(tmp_path, world, spans, per_key):
-    _run(_hand_off, world, tmp_path / "store", spans, per_key)
+def test_state_passing_hands_each_row_on_as_one_rank_runs_it(world, spans, per_key):
+    run_gloo(_hand_off, world, spans, per_key)
 
 
 # --- when a step splits ---------------------------------------------------------------------------
@@ -838,9 +826,9 @@ _MIXED = [(1, 2, True), (1, 4, True), (6, 5, True), (1, 8, False), (5, 9, False)
 ], ids=["gdn-2", "gdn-3", "gdn-3-middle-piece", "gdn-2-mixed", "gdn-3-mixed-sink-off", "gdn-2-mixed-own-gate-dtype",
         "mamba2-3", "mamba2-3-middle-piece-sink-off"])
 def test_a_recurrent_layer_on_a_split_step_matches_one_rank(
-    tmp_path, variant, world, layout, walk, sink, gate_dtype, exchange,
+    variant, world, layout, walk, sink, gate_dtype, exchange,
 ):
-    _run(_linear_split, world, tmp_path / "store", variant, exchange, layout, walk, sink, False, gate_dtype)
+    run_gloo(_linear_split, world, variant, exchange, layout, walk, sink, False, gate_dtype)
 
 
 def _nccl_entry(rank, fn, world, store_path, args):
@@ -1070,8 +1058,8 @@ def _compiled_packs(rank, world):
 
 
 @pytest.mark.parametrize("world", [2, 3])
-def test_compiled_sequence_parallel_stack_takes_new_pack_lengths_without_recompiling(tmp_path, world):
-    _run(_compiled_packs, world, tmp_path / "store")
+def test_compiled_sequence_parallel_stack_takes_new_pack_lengths_without_recompiling(world):
+    run_gloo(_compiled_packs, world)
 
 
 def _wan_step(rank, world, grid):
@@ -1144,8 +1132,8 @@ def _wan_step(rank, world, grid):
 
 
 @pytest.mark.parametrize("grid", [(2, 4, 4), (3, 2, 6), (3, 4, 6)], ids=["even", "uneven", "runs"])
-def test_wan_dit_over_its_sequence_shard_matches_one_rank(tmp_path, grid):
+def test_wan_dit_over_its_sequence_shard_matches_one_rank(grid):
     """Each SP rank keeps its slice of each row's tokens, their RoPE and their frames' timesteps.
     Over two ranks, 8 tokens split on whole frames, 9 cut a frame (modulation per token), and 18
     split 9/9 cut a frame of 6 (modulation per half frame)."""
-    _run(_wan_step, 2, tmp_path / "store", grid)
+    run_gloo(_wan_step, 2, grid)

@@ -144,11 +144,16 @@ file goes whole to one shard, where its seconds in CI even the shards out, or by
 stable hash of its path while it has none
 ([scripts/ci/shard_plugin.py](scripts/ci/shard_plugin.py), `MSTAR_CI_SHARD=i/n`). When
 the shards drift apart, refresh the seconds from a green run's reports with
-[scripts/ci/shard_durations.py](scripts/ci/shard_durations.py). `test_tp_async_lockstep_sim.py`
-runs in a job beside them, "CPU Core (TP lockstep sim)", and a "CPU Core" job
-passes only when all five did. It needs no GPU or model weights. New updates cancel
+[scripts/ci/shard_durations.py](scripts/ci/shard_durations.py). `test_tp_async_lockstep_sim.py`,
+which imports nothing of mstar, runs in a job beside them, "CPU Core (TP lockstep sim)", and a
+"CPU Core" job passes only when all five did. It needs no GPU or model weights. New updates cancel
 an older CPU Core run for the same PR. The installation and invocation commands are in
 [the CI workflow](.github/workflows/ci.yml).
+
+A PR runs only the jobs its files can affect, by the rules in
+[scripts/ci/affected.py](scripts/ci/affected.py). A file no rule covers runs every job, and so do the
+merge queue and `main`. When a test starts to read a file from a new place,
+`test/ci/test_ci_affected.py` fails until a rule says so.
 
 There is no list of test files to add to: a new module under one of those
 directories runs in CI as soon as it exists, so it must pass or skip on a

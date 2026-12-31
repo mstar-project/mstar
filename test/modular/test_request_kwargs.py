@@ -33,6 +33,8 @@ def test_known_fields_pass_unchanged():
     {"temperature": "hot"}, {"temperature": -1}, {"temperature": float("nan")},
     {"top_p": 0}, {"top_p": 1.5}, {"ignore_eos": "maybe"}, {"language": 5},
     {"timestamps": "letters"}, {"seed": 2**63}, {"seed": -2**64},
+    {"top_k": 2**63}, {"top_k": 2**64}, {"max_output_tokens": 2**64},
+    {"min_tokens": 2**64}, {"repetition_window": 2**64}, {"top_p_min_keep": 2**64},
     # strings the API would have normalized are not coerced here
     {"max_output_tokens": "32"}, {"temperature": "0.2"}, {"ignore_eos": "false"}, {"top_k": 5.0},
 ])

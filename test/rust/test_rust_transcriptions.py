@@ -596,6 +596,7 @@ REFUSALS = {
     ),
     "seed-fractional": ([("seed", "5.5")], ["1 validation error for TranscriptionRequest", "seed"]),
     "seed-past-int64": ([("seed", str(2**70))], ["seed must fit in a signed 64-bit integer"]),
+    "top-k-past-int64": ([("top_k", str(2**64))], ["top_k must fit in a signed 64-bit integer"]),
     "bad-knob": ([("top_p", "2")], ["top_p"]),
     "bad-knob-order": ([("top_k", "1.5"), ("temperature", "-1")], ["top_k"]),
     "response-format-null": ([("response_format", "null")], ["response_format must be one of", "'null'"]),

@@ -665,3 +665,48 @@ def test_tts_kv_must_hold_every_admitted_spoken_reply():
     for config in (a_deployment(tts_pages=32 * 32), a_deployment(cap=None)):
         with pytest.raises(ValueError, match="tts_kv"):
             model.validate_config_yaml(config, "minicpm_o.yaml")
+
+
+def test_process_prompt_drops_spent_raw_image_and_audio_uploads(tmp_path):
+    """Spent raw image/audio uploads return [] so the data worker drops them before SHM staging."""
+    import re
+
+    from mstar.model.multimodal import PromptPart
+
+    specials = {
+        "<|listen|>": 1, "<image>": 2, "</image>": 3, "<slice>": 4, "</slice>": 5,
+        "<|audio_start|>": 6, "<|audio_end|>": 7, "<unk>": 8,
+    }
+    pattern = re.compile("(" + "|".join(re.escape(k) for k in specials) + ")")
+
+    class _StubTokenizer:
+        def apply_chat_template(self, msgs, **_kwargs):
+            return "\n".join(m["content"] for m in msgs)
+
+        def convert_tokens_to_ids(self, tok):
+            return specials[tok]
+
+        def encode(self, text):
+            return [specials[p] if p in specials else 9 for p in pattern.split(text) if p]
+
+    model = a_model(tmp_path)
+    model.tokenizer = _StubTokenizer()
+
+    text_only = model.process_prompt("Hello.", ["text"], ["text"]).new_input_tensors
+    assert "image_inputs" not in text_only and "audio_inputs" not in text_only
+
+    omni = model.process_prompt(
+        None, ["image", "audio", "text"], ["text"],
+        tensors={"image_inputs": [an_image(64, 64)], "audio_inputs": [a_clip(1.0)]},
+        prompt_parts=[PromptPart("image"), PromptPart("audio"), PromptPart("text", "Describe.")],
+    ).new_input_tensors
+    assert omni["image_inputs"] == [] and omni["audio_inputs"] == []
+    assert "pixel_values" in omni and "audio_features" in omni
+
+    # Even a clip too short to produce audio_features must still drop its raw upload.
+    short_audio = model.process_prompt(
+        None, ["text", "audio"], ["text"],
+        tensors={"audio_inputs": [a_clip(0.06)]},
+        prompt_parts=[PromptPart("text", "Listen."), PromptPart("audio")],
+    ).new_input_tensors
+    assert short_audio["audio_inputs"] == [] and "audio_features" not in short_audio
