@@ -11,7 +11,13 @@ node_groups:
     ranks: [0, 1, 2, 3]
     tp_size: 4
 
+# The KV pool takes what boot leaves of this share of the GPU. The rest is mostly for images and
+# video, which wait until there is room.
+gpu_memory_fraction: 0.9
 resources:
+  kv_cache:
+    # shared by KV and the GDN states prompts save for the prefix cache, 19 pages each
+    max_num_pages: auto
   gdn_state:
     max_slots: 129
     # state_dtype: bfloat16  # default: the checkpoint's mamba_ssm_dtype (float32)

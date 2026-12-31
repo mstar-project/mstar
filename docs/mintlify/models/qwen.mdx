@@ -158,7 +158,7 @@ Deployment knobs in the YAML:
 
 | Knob | Default | Effect |
 |---|---|---|
-| `resources.kv_cache.max_num_pages` | 2048, 1024 in `qwen3_8b.yaml`, or [`auto`](/reference/config#auto-pools) in Qwen3.5's one-GPU and DP2 configs | KV pool size in 128-token pages. Raise it for many concurrent long videos: a 1 to 3 minute video is a prefill of about 11k to 12k tokens. On Qwen3.5 it also holds the DeltaNet states prompts save for the prefix cache, 13 pages each, or 19 on a 27B. |
+| `resources.kv_cache.max_num_pages` | 2048. The shipped configs set [`auto`](/reference/config#auto-pools) for Qwen3.5 and Qwen3.8, except with MTP, 1024 in `qwen3_8b.yaml`, and 4096 pages of 32 tokens for Qwen3-8B with a drafter | KV pool size in pages, of 128 tokens unless the config sets `page_size`. Where it's a count, raise it for many concurrent long videos: a 1 to 3 minute video is a prefill of about 11k to 12k tokens. On Qwen3.5 it also holds the DeltaNet states prompts save for the prefix cache, 13 pages each, or 19 on a 27B. |
 | `resources.gdn_state.max_slots` | 256, or 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one spare. |
 | `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state traffic at some precision and needs FlashInfer's bf16 decode kernel. |
 | `prefill_token_buckets` | | The prefill sizes captured as CUDA graphs for each [walk](/architecture#graph-walks), the path a request takes through the model ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
