@@ -310,6 +310,8 @@ def _path(tmp_path, name):
     ("vjepa2", "video", "garbage.mp4"),
 ])
 def test_an_upload_that_will_not_decode_is_a_400(tmp_path, monkeypatch, model, modality, name):
+    if model in {"fish_s2_pro", "qwen3_tts", "voxcpm2", "nemotron_duplex"}:
+        pytest.importorskip("soundfile")  # their only decoder
     loader = MODELS[model]()
     _torchcodec(monkeypatch, _refuse)
     chunk, cleaned = _preprocess_failure(loader, {modality: [_path(tmp_path, name)]})
