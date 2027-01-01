@@ -228,6 +228,16 @@ def test_bad_env_value_stops_the_data_worker_at_startup(monkeypatch, name):
         PreprocessWorker(model=None)
 
 
+def test_startup_rejects_the_retired_video_pixel_limit(monkeypatch):
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", "12345")
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
+        check_media_limits()
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", "  \t")
+    check_media_limits()
+    monkeypatch.delenv("MSTAR_MAX_VIDEO_PIXELS")
+    check_media_limits()
+
+
 @dataclass
 class _Metadata:
     num_frames: int = 1000
@@ -297,6 +307,14 @@ def _media_io_without_torchcodec(monkeypatch):
 def test_video_budget_requires_positive_integer_bytes_per_pixel(value):
     with pytest.raises(ValueError, match="bytes_per_pixel must be a positive integer"):
         VideoBudget(bytes_per_pixel=value)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "3"])
+def test_video_budget_rejects_invalid_bytes_per_pixel_override(value):
+    budget = VideoBudget()
+    with pytest.raises(ValueError, match="bytes_per_pixel must be a positive integer"):
+        budget.add(64, 64, bytes_per_pixel=value)
+    assert budget.bytes == 0
 
 
 def test_default_video_budget_counts_the_float32_copy(monkeypatch):
@@ -503,6 +521,67 @@ def test_cosmos3_pyav_fallback_counts_tiny_frames(tmp_path, monkeypatch):
         model.load_video(path, "cpu")
 
 
+def test_qwen3_omni_chunks_only_large_video_resizes(monkeypatch):
+    _media_io_with_torchcodec(monkeypatch)
+    calls = []
+
+    def resize(img, size, mode, *, antialias):
+        calls.append(img.shape)
+        batch = img.unsqueeze(0) if img.ndim == 3 else img
+        out = torch.nn.functional.interpolate(batch.float(), size, mode=mode, antialias=antialias)
+        return out[0] if img.ndim == 3 else out
+
+    functional = types.SimpleNamespace(resize=resize, crop=object())
+    transforms = types.SimpleNamespace(functional=functional, InterpolationMode=object())
+    vp = types.SimpleNamespace(transforms=transforms)
+    backends = {}
+    _video_reader.install_budgeted_readers(backends, vp)
+    proxy = vp.transforms
+    _video_reader.install_budgeted_readers(backends, vp)
+    assert vp.transforms is proxy
+    assert proxy is not transforms and proxy.mstar_chunked_resize
+    assert proxy.InterpolationMode is transforms.InterpolationMode
+    assert proxy.functional.crop is functional.crop
+    assert transforms.functional is functional and functional.resize is resize
+
+    video = torch.arange(20, dtype=torch.uint8).view(20, 1, 1, 1).expand(20, 3, 16, 20)
+    for img in (video, video[:8], video[:2], video[0]):
+        expected = resize(img, (8, 10), "nearest", antialias=False)
+        calls.clear()
+        actual = proxy.functional.resize(img, (8, 10), "nearest", antialias=False)
+        if img is video:
+            assert [shape[0] for shape in calls] == [8, 8, 4]
+        else:
+            assert calls == [img.shape]
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual, expected)
+
+
+def test_qwen3_omni_leaves_torchvision_transforms_unchanged(monkeypatch):
+    transforms = pytest.importorskip("torchvision.transforms")
+    _media_io_without_torchcodec(monkeypatch)
+    functional = transforms.functional
+    resize = functional.resize
+    vp = types.SimpleNamespace(transforms=transforms)
+    _video_reader.install_budgeted_readers({}, vp)
+    assert vp.transforms is not transforms
+    assert transforms.functional is functional
+    assert functional.resize is resize
+    assert not getattr(transforms, "mstar_chunked_resize", False)
+
+
+def test_qwen3_omni_skips_missing_resize(monkeypatch):
+    _media_io_with_torchcodec(monkeypatch)
+    _video_reader.install_budgeted_readers({}, None)
+    vp = types.SimpleNamespace()
+    _video_reader.install_budgeted_readers({}, vp)
+    assert not hasattr(vp, "transforms")
+    transforms = types.SimpleNamespace(functional=types.SimpleNamespace(resize=None))
+    vp.transforms = transforms
+    _video_reader.install_budgeted_readers({}, vp)
+    assert vp.transforms is transforms
+
+
 def test_qwen3_omni_checks_sampled_frames_before_fetch_video(monkeypatch):
     try:
         from mstar.model.qwen3_omni import qwen3_omni_model
@@ -626,7 +705,7 @@ def test_the_whole_clip_reader_counts_frames_as_it_decodes(tmp_path, monkeypatch
     for name in ("qwen_omni_utils", "qwen_omni_utils.v2_5"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "qwen_omni_utils.v2_5.vision_process", vision)
-    required = 64 * 64 * 15 * 10
+    required = 64 * 64 * (10 * 3 + 4 * 12)
     monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required - 1))
     with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
         read_video_whole_budgeted({"video": path})
@@ -635,6 +714,28 @@ def test_the_whole_clip_reader_counts_frames_as_it_decodes(tmp_path, monkeypatch
     assert video.shape == (4, 3, 64, 64) and video.dtype == torch.uint8
     assert metadata["total_num_frames"] == 10 and metadata["frames_indices"].tolist() == [0, 3, 6, 9]
     assert round(metadata["fps"]) == 30 and sample_fps == pytest.approx(4 / 10 * metadata["fps"])
+
+
+def test_whole_clip_reader_charges_decoded_and_sampled_frames_together(tmp_path, monkeypatch):
+    path = _mp4(tmp_path / "clip.mp4", frames=10)
+    vision = types.ModuleType("qwen_omni_utils.v2_5.vision_process")
+    vision.smart_nframes = lambda ele, total_frames, video_fps: 2
+    for name in ("qwen_omni_utils", "qwen_omni_utils.v2_5"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "qwen_omni_utils.v2_5.vision_process", vision)
+    required = 10 * 64 * 64 * 3 + 2 * 64 * 64 * 12
+    assert required < 10 * 64 * 64 * 15
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required))
+    budget = RequestMediaBudget(num_files=1)
+    with budget.file():
+        video, metadata, _ = read_video_whole_budgeted({"video": path})
+    assert video.shape == (2, 3, 64, 64)
+    assert metadata["frames_indices"].tolist() == [0, 9]
+    assert budget.used["video"] == required
+
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_BYTES", str(required - 1))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_BYTES"):
+        read_video_whole_budgeted({"video": path})
 
 
 @pytest.mark.parametrize("fmt", ["BMP", "TIFF"])

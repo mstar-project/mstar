@@ -53,7 +53,8 @@ The data worker validates these limits on startup. They apply across all files i
 | Variable | Default | Meaning |
 |----|----|----|
 | `MSTAR_MAX_IMAGE_PIXELS` | `89478485` | Total decoded pixels allowed across the request’s images. Checked from file headers before decode. |
-| `MSTAR_MAX_VIDEO_BYTES` | `3221225472` | Byte limit for decoded video frames across a request (3 GiB). Each frame counts at least 12 KiB. Qwen3.5 counts 3 bytes per pixel for uint8 RGB. V-JEPA 2 reserves 6 because PyAV keeps the frames while stacking them. The base loader, Cosmos3 and Qwen3-Omni count 15 for uint8 RGB and a float32 copy. |
+| `MSTAR_MAX_VIDEO_BYTES` | `3221225472` | Byte limit for decoded video frames across a request (3 GiB). Each frame counts at least 12 KiB. Qwen3.5 counts 3 bytes per pixel for uint8 RGB. V-JEPA 2 reserves 6 because PyAV keeps the frames while stacking them. The base loader, Cosmos3 and Qwen3-Omni count 15 for uint8 RGB and a float32 copy. Qwen3-Omni's whole-clip fallback counts 3 bytes per pixel per decoded frame plus 12 per sampled frame. Its `fetch_video` resizes up to 8 frames at a time to reduce peak memory. Cosmos3 video-to-video decodes the entire conditioning clip. At 720p and 30 fps, the default fits about 7.8 seconds, down from about 39 seconds under the removed pixel limit. Raise `MSTAR_MAX_VIDEO_BYTES` for longer video-to-video clips. Unset `MSTAR_MAX_VIDEO_PIXELS` before startup. |
+| `MSTAR_MAX_VIDEO_PIXELS` | unset | Retired. A nonblank value stops startup with an error directing you to `MSTAR_MAX_VIDEO_BYTES`. |
 | `MSTAR_MAX_MEDIA_FILES` | `16` | Total image, video and audio attachments allowed per request. A model can impose a smaller limit. |
 | `MSTAR_MAX_AUDIO_SECONDS` | `3600` | Maximum total decoded audio duration per request, checked before and during decoding. |
 

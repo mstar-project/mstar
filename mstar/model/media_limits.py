@@ -104,6 +104,11 @@ def check_media_limits() -> None:
     from PIL import Image
 
     limit = max_image_pixels()
+    if os.environ.get("MSTAR_MAX_VIDEO_PIXELS", "").strip():
+        raise ValueError(
+            "MSTAR_MAX_VIDEO_PIXELS was replaced by MSTAR_MAX_VIDEO_BYTES; "
+            "set MSTAR_MAX_VIDEO_BYTES and unset MSTAR_MAX_VIDEO_PIXELS"
+        )
     max_video_bytes()
     max_media_files()
     max_audio_seconds()
@@ -620,6 +625,12 @@ def probe_video(filepath: str) -> tuple[int, float, int, int] | None:
     return None
 
 
+def _validate_bytes_per_pixel(bytes_per_pixel: int) -> int:
+    if isinstance(bytes_per_pixel, bool) or not isinstance(bytes_per_pixel, int) or bytes_per_pixel <= 0:
+        raise ValueError("bytes_per_pixel must be a positive integer")
+    return bytes_per_pixel
+
+
 class VideoBudget:
     """Count decoded frame bytes, including copies the loader holds together.
 
@@ -627,14 +638,13 @@ class VideoBudget:
     Charge at least ``MIN_FRAME_BYTES`` for the per-frame overhead of tiny frames."""
 
     def __init__(self, bytes_per_pixel: int = 3) -> None:
-        if isinstance(bytes_per_pixel, bool) or not isinstance(bytes_per_pixel, int) or bytes_per_pixel <= 0:
-            raise ValueError("bytes_per_pixel must be a positive integer")
+        self.bytes_per_pixel = _validate_bytes_per_pixel(bytes_per_pixel)
         self.limit = max_video_bytes()
-        self.bytes_per_pixel = bytes_per_pixel
         self.bytes = 0
 
-    def add(self, height: int, width: int, frames: int = 1) -> None:
-        self.bytes += max(int(height) * int(width) * self.bytes_per_pixel, MIN_FRAME_BYTES) * int(frames)
+    def add(self, height: int, width: int, frames: int = 1, *, bytes_per_pixel: int | None = None) -> None:
+        bpp = self.bytes_per_pixel if bytes_per_pixel is None else _validate_bytes_per_pixel(bytes_per_pixel)
+        self.bytes += max(int(height) * int(width) * bpp, MIN_FRAME_BYTES) * int(frames)
         if self.bytes > self.limit:
             raise ValueError(
                 f"video decodes to more than {self.limit} bytes. Send a shorter "

@@ -9,6 +9,7 @@ from mstar.model.media_limits import VideoBudget
 
 # the readers that decode only the frames fetch_video samples
 SAMPLED_READERS = ("decord", "torchcodec", "media_io")
+_RESIZE_CHUNK_FRAMES = 8
 
 _header_charged: ContextVar[bool] = ContextVar("qwen3_omni_video_header_charged", default=False)
 
@@ -71,6 +72,42 @@ def read_video_media_io(ele: dict) -> tuple[torch.Tensor, dict, float]:
     return video, metadata, picked["sample_fps"]
 
 
+class _ChunkedResizeFunctional:
+    """Limit temporary resize buffers to eight video frames at a time."""
+
+    def __init__(self, functional):
+        self._functional = functional
+
+    def __getattr__(self, name):
+        return getattr(self._functional, name)
+
+    def resize(self, img, size, *args, **kwargs):
+        if not isinstance(img, torch.Tensor) or img.ndim != 4 or img.shape[0] <= _RESIZE_CHUNK_FRAMES:
+            return self._functional.resize(img, size, *args, **kwargs)
+
+        first = self._functional.resize(img[:_RESIZE_CHUNK_FRAMES], size, *args, **kwargs)
+        out = torch.empty((img.shape[0], *first.shape[1:]), dtype=first.dtype, device=first.device)
+        out[:_RESIZE_CHUNK_FRAMES] = first
+        del first
+        for start in range(_RESIZE_CHUNK_FRAMES, img.shape[0], _RESIZE_CHUNK_FRAMES):
+            end = start + _RESIZE_CHUNK_FRAMES
+            out[start:end] = self._functional.resize(img[start:end], size, *args, **kwargs)
+        return out
+
+
+class _ChunkedResizeTransforms:
+    """Scope chunked resize to the transforms used by fetch_video."""
+
+    mstar_chunked_resize = True
+
+    def __init__(self, transforms_mod):
+        self._transforms = transforms_mod
+        self.functional = _ChunkedResizeFunctional(transforms_mod.functional)
+
+    def __getattr__(self, name):
+        return getattr(self._transforms, name)
+
+
 def install_budgeted_readers(backends: dict, vision_process=None) -> None:
     """Bound every reader in qwen-omni-utils' ``VIDEO_READER_BACKENDS``.
 
@@ -90,6 +127,16 @@ def install_budgeted_readers(backends: dict, vision_process=None) -> None:
     import os
 
     from mstar.model.components.media_io import uses_torchcodec
+
+    if vision_process is not None:
+        transforms_mod = getattr(vision_process, "transforms", None)
+        functional_mod = getattr(transforms_mod, "functional", None)
+        if (
+            functional_mod is not None
+            and callable(getattr(functional_mod, "resize", None))
+            and not getattr(transforms_mod, "mstar_chunked_resize", False)
+        ):
+            vision_process.transforms = _ChunkedResizeTransforms(transforms_mod)
 
     if backends.get("torchvision") is not read_video_whole_budgeted:
         backends["torchvision"] = read_video_whole_budgeted
@@ -130,8 +177,8 @@ def read_video_whole_budgeted(ele: dict) -> tuple[torch.Tensor, dict, float]:
     if path.startswith("file://"):
         path = path[len("file://"):]
     start, end = ele.get("video_start", 0.0), ele.get("video_end")
-    # The frame list overlaps the uint8 stack. After return, fetch_video holds uint8 and float32 RGB.
-    budget = VideoBudget(bytes_per_pixel=15)
+    # Decoded frames hold uint8 RGB (3 B/px). Only sampled frames also get a float32 copy (12 B/px).
+    budget = VideoBudget(bytes_per_pixel=3)
     frames = []
     with av.open(path) as container:
         stream = container.streams.video[0]
@@ -149,6 +196,10 @@ def read_video_whole_budgeted(ele: dict) -> tuple[torch.Tensor, dict, float]:
     total = len(frames)
     nframes = smart_nframes(ele, total_frames=total, video_fps=fps)
     idx = torch.linspace(0, total - 1, nframes).round().long()
-    video = torch.stack([frames[i] for i in idx.tolist()])
+    sampled = [frames[i] for i in idx.tolist()]
+    for frame in sampled:
+        budget.add(frame.shape[1], frame.shape[2], bytes_per_pixel=12)
+    del frames
+    video = torch.stack(sampled)
     metadata = dict(fps=fps, frames_indices=idx, total_num_frames=total, video_backend="torchvision")
     return video, metadata, nframes / max(total, 1e-6) * fps
