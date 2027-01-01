@@ -636,10 +636,9 @@ def test_kernel_settings_set_a_within_step_reads_segment_ceiling_and_compile_op(
     assert (config.max_segments_per_step, config.compile_op) == (64, True)
 
 
-@pytest.mark.parametrize("field, value", [("splits", ()), ("decode_fmha", True)])
-def test_a_within_step_read_refuses_the_paged_kernel_settings(field, value):
-    with pytest.raises(ValueError, match=rf"Array 'vision': kernel_settings\['vision_attn'\] sets \['{field}'\]"):
-        build_specs([_within()], kernel_settings={"vision_attn": {field: value}})
+def test_a_within_step_read_refuses_a_paged_reads_splits():
+    with pytest.raises(ValueError, match=r"Array 'vision': kernel_settings\['vision_attn'\] sets \['splits'\]"):
+        build_specs([_within()], kernel_settings={"vision_attn": {"splits": ()}})
 
 
 @pytest.mark.parametrize("field, value", [("max_segments_per_step", 1), ("compile_op", True)])
@@ -652,10 +651,10 @@ def test_kernel_settings_still_reach_a_paged_read_and_update():
     split = CombinedSplit("mixed", prefill_walks=("prefill",))
     specs = build_specs(
         [_kv(), _value()],
-        kernel_settings={"attn": {"splits": (split,), "decode_fmha": True}, "linear": {"splits": (split,)}},
+        kernel_settings={"attn": {"splits": (split,)}, "linear": {"splits": (split,)}},
     )
     by_key = {spec.resource_key: spec for spec in specs}
-    assert by_key["attn"].config.splits == (split,) and by_key["attn"].config.decode_fmha
+    assert by_key["attn"].config.splits == (split,)
     assert by_key["linear"].config.splits == (split,)
 
 

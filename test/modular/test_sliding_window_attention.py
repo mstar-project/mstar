@@ -700,9 +700,10 @@ class Pool(NamedTuple):
                             head_dim=self.head_dim, max_seq_len=1024, page_size=self.page_size,
                             max_num_pages=self.max_num_pages)
         return resolve_spec_dependencies([KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)] + [
+            # tensor cores, to match the windowless attentions `_Stack` builds, so outputs compare bit for bit
             AttentionSpec(resource_key=f"attn{window}", nodes={"LLM"}, config=AttentionConfig(
                 "kv", sliding_window=window if grouped else None, flashinfer_backend=backend, splits=splits,
-                layers=self.sliding if grouped and window else None,
+                layers=self.sliding if grouped and window else None, decode_tensor_cores=True,
             ))
             for window in self.windows()
         ])
@@ -717,6 +718,8 @@ class Pool(NamedTuple):
 POOLS = {
     # layer 0 full, the rest sliding: 192-token full pages, 64-token sliding ones
     "192/64": Pool(num_layers=4, page_size=192, sliding=(1, 2, 3)),
+    # Ripple's shape, whose full pages trtllm-gen's decode kernel takes on a B200 or B300
+    "256/64": Pool(num_layers=5, page_size=256, sliding=(1, 2, 3, 4)),
     # 8 full and 23 sliding layers, 184/64
     "184/64": Pool(num_layers=31, page_size=184, sliding=tuple(range(8, 31))),
     # Muse Spark's shape at head_dim 64, with a window of whole 64-token sliding pages
