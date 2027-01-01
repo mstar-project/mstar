@@ -1914,6 +1914,7 @@ def test_the_fmha_gather_reads_its_own_pools_table_and_lengths(monkeypatch, pool
     manager.resident_gather(captured)
     assert wrapper.calls == [(captured.buffers.kv_len[pool], live[pool]._resident.block_table.col)]
     assert captured.reads_tables and not captured.host_planned
+    assert captured.lengths_only == {pool}, "beside an attention that plans on the host, the pool would lay out pages"
 
 
 def test_an_fmha_wrapper_over_a_pool_the_step_only_reads_keeps_its_host_plan(monkeypatch):

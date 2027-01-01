@@ -232,10 +232,6 @@ class WhisperModel(Model):
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         requests = self.MAX_CONCURRENT_REQUESTS
         return {
-            # Whisper is MHA: the CUDA-core decode kernel beats the
-            # tensor-core one, which pads one query head per KV head to a tile
-            ATTN: {"decode_tensor_cores": False},
-            CROSS_ATTN: {"decode_tensor_cores": False},
             # 448 positions are 4 pages a request. The 30 s window's 1500
             # tokens are 12, held from prefill to the last token; 769 pages at
             # ~15 GiB for large-v3.
