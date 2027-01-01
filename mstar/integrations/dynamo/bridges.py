@@ -191,13 +191,15 @@ class _BadRequestError(*_PUBLIC_400_BASES):
 
 
 class _EngineRefusalError(Exception):
-    """A scrubbed engine refusal. Both status_code and code carry the HTTP status
-    at the bridge boundary. How Dynamo serializes them is unverified.
+    """Dynamo reads both ``code`` and ``message`` to preserve HTTP status codes
+    404, 409, 413, 429 and 503. It substitutes its own status text for non-400
+    codes and passes through custom text only for 400 (``_BadRequestError``).
     """
 
     def __init__(self, status_code: int, message: str):
         super().__init__(message)
         self.status_code = self.code = status_code
+        self.message = message
 
 
 @contextlib.contextmanager

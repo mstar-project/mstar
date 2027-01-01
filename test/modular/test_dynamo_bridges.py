@@ -788,6 +788,8 @@ def test_an_engine_refusal_keeps_its_status_and_scrubbed_text(status):
     assert not isinstance(exc, RuntimeError)
     assert exc.status_code == exc.code == status
     assert str(exc) == "cannot read frame.png"
+    if status != 400:
+        assert exc.message == "cannot read frame.png"
 
 
 @pytest.mark.parametrize("metadata", [
@@ -829,6 +831,8 @@ def test_an_engine_error_chunk_after_submit(tmp_path, run, status, error):
     else:
         assert failed.value.status_code == failed.value.code == status
         assert str(failed.value) == "cannot read frame.png"
+        if error is _EngineRefusalError:
+            assert failed.value.message == "cannot read frame.png"
 
 
 def test_a_type_error_before_submit_is_a_refusal_too(tmp_path, caplog):
