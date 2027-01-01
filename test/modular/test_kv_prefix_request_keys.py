@@ -553,6 +553,9 @@ class _LaidOut(_Model):
     def preprocess_fingerprint(self):
         return "stub"
 
+    def max_input_files(self):
+        return {"image": None, "video": None}
+
     def load_image(self, filepath, device):
         if self._rewrites is not None:
             with open(filepath, "wb") as file:

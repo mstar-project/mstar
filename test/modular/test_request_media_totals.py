@@ -1,17 +1,20 @@
 """A request's media is refused by what its files add up to, and by the
 model's per-modality file count, before the data worker decodes the files."""
+import ast
 import importlib
 import queue
 import struct
 import sys
 import types
 import wave
+from pathlib import Path
 
 import pytest
 import torch
 
 from mstar.model.base import TensorAndMetadata
-from mstar.model.media_limits import UNKNOWN_FRAMES, RequestMediaBudget, check_media_limits
+from mstar.model.media_limits import UNKNOWN_FRAMES, RequestMediaBudget, check_file_counts, check_media_limits
+from mstar.model.registry import MODEL_REGISTRY
 from mstar.testing_utils.model import make_model
 
 RATE = 16_000
@@ -88,9 +91,11 @@ def _fake_model(loaded, seconds, max_input_files=None):
     def process_prompt(*_args, **_kwargs):
         raise _ReachedPromptError
 
+    if max_input_files is None:
+        max_input_files = {"image": None, "audio": None, "video": None}
     return make_model(
         load_audio=_recording_loader(loaded, seconds),
-        max_input_files=lambda: dict(max_input_files or {}),
+        max_input_files=lambda: dict(max_input_files),
         process_prompt=process_prompt,
     )
 
@@ -117,29 +122,61 @@ ONE_CLIP_MODELS = [
 ]
 
 
-@pytest.mark.parametrize("module, cls", ONE_CLIP_MODELS)
-def test_one_clip_file_limits(module, cls):
-    model = object.__new__(getattr(importlib.import_module(module), cls))
-    assert model.max_input_files() == {"audio": 1, "image": 0, "video": 0}
+@pytest.mark.parametrize("modality", ["image", "audio", "video"])
+def test_empty_limits_refuse_all_uploads(modality):
+    with pytest.raises(ValueError, match=f"attaches 1 {modality} files; this model takes at most 0"):
+        check_file_counts({modality: 1}, {})
 
 
-@pytest.mark.parametrize("module, cls", [
-    ("mstar.model.kokoro.kokoro_model", "KokoroModel"),
-    ("mstar.model.orpheus.orpheus_model", "OrpheusModel"),
-    ("mstar.model.z_image.z_image_model", "ZImageModel"),
-])
-def test_text_only_file_limits(module, cls):
-    model = object.__new__(getattr(importlib.import_module(module), cls))
-    assert model.max_input_files() == {"image": 0, "audio": 0, "video": 0}
+def test_uncapped_images_still_count_toward_the_request_limit(monkeypatch):
+    monkeypatch.setenv("MSTAR_MAX_MEDIA_FILES", "2")
+    check_file_counts({"image": 2}, {"image": None})
+    RequestMediaBudget(num_files=2)
+    with pytest.raises(ValueError, match="MSTAR_MAX_MEDIA_FILES"):
+        RequestMediaBudget(num_files=3)
 
 
-@pytest.mark.parametrize("num_cameras", [1, 3])
-def test_pi05_file_limits(num_cameras):
-    from mstar.model.pi05.pi05_model import Pi05Model
+@pytest.mark.parametrize("modality", ["audio", "video"])
+def test_uncapped_images_do_not_allow_other_files(modality):
+    with pytest.raises(ValueError, match=f"attaches 1 {modality} files; this model takes at most 0"):
+        check_file_counts({modality: 1}, {"image": None})
 
-    model = object.__new__(Pi05Model)
-    model.config = types.SimpleNamespace(num_cameras=num_cameras)
-    assert model.max_input_files() == {"image": num_cameras, "audio": 0, "video": 0}
+
+def test_nonpositive_counts_are_ignored():
+    check_file_counts({"audio": 0}, {})
+    check_file_counts({"audio": 0}, {"audio": 0})
+    check_file_counts({"audio": -1}, {})
+
+
+def _model_class(module, cls):
+    """Read the class without importing its optional dependencies."""
+    path = Path(__file__).resolve().parents[2].joinpath(*module.split(".")).with_suffix(".py")
+    tree = ast.parse(path.read_bytes(), filename=str(path))
+    return next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == cls)
+
+
+def _defines_file_limits(node):
+    return any(isinstance(item, ast.FunctionDef) and item.name == "max_input_files" for item in node.body)
+
+
+def test_registered_models_declare_their_file_limits():
+    no_files = {"Glm52Model", "KokoroModel", "LTX25Model", "OrpheusModel", "TLPModel", "ZImageModel"}
+    inherited = {"VJepa2ACModel": "VJepa2Model"}
+    decoder = _model_class("mstar.model.multimodal_decoder", "MultimodalDecoderModel")
+    assert _defines_file_limits(decoder)
+
+    for module, cls in sorted(set(MODEL_REGISTRY.values())):
+        node = _model_class(module, cls)
+        bases = {base.id for base in node.bases if isinstance(base, ast.Name)}
+        defines = _defines_file_limits(node)
+        if cls in no_files:
+            assert "Model" in bases and not defines, cls
+        elif cls in inherited:
+            parent = inherited[cls]
+            assert parent in bases and not defines, cls
+            assert _defines_file_limits(_model_class(module, parent)), parent
+        else:
+            assert defines or decoder.name in bases, cls
 
 
 def _one_clip_model(module, cls, loaded):
@@ -179,6 +216,14 @@ def test_one_ordinary_clip_still_loads(tmp_path, headers, module, cls):
     ("mstar.model.omnivoice.omnivoice_model", "OmniVoiceModel", "video"),
     ("mstar.model.qwen3_asr.qwen3_asr_model", "Qwen3ASRModel", "image"),
     ("mstar.model.kokoro.kokoro_model", "KokoroModel", "audio"),
+    ("mstar.model.tlp.tlp_model", "TLPModel", "image"),
+    ("mstar.model.tlp.tlp_model", "TLPModel", "audio"),
+    ("mstar.model.tlp.tlp_model", "TLPModel", "video"),
+    ("mstar.model.glm52.glm52_model", "Glm52Model", "image"),
+    ("mstar.model.ltx2_5.ltx2_5_model", "LTX25Model", "image"),
+    ("mstar.model.z_image.z_image_model", "ZImageModel", "image"),
+    ("mstar.model.bagel.bagel_model", "BagelModel", "audio"),
+    ("mstar.model.bagel.bagel_model", "BagelModel", "video"),
 ])
 def test_a_file_the_model_cannot_use_is_refused_before_it_is_decoded(monkeypatch, module, cls, modality):
     loaded = []

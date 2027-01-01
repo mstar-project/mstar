@@ -879,15 +879,15 @@ SLOW_PROMPT_S = 0.03
 
 class _MediaModel(StubModel):
     """Decodes images with the base model's real loader and WAVs with the
-    stdlib (CI has neither soundfile nor torchcodec); takes one image per
-    request. The prompt text can slow, hold or fail its prompt processing."""
+    stdlib (CI has neither soundfile nor torchcodec); takes one image and any audio
+    clips per request. The prompt text can slow, hold or fail its prompt processing."""
 
     def __init__(self):
         self.holding = threading.Event()
         self.release = threading.Event()
 
     def max_input_files(self):
-        return {"image": 1}
+        return {"image": 1, "audio": None}
 
     def load_image(self, filepath, device):
         from mstar.model.base import Model

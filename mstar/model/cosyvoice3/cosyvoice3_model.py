@@ -602,7 +602,7 @@ class CosyVoice3Model(Model):
     # -----------------------------------------------------------------------
 
     def max_input_files(self) -> dict[str, int]:
-        return {"audio": 1, "image": 0, "video": 0}
+        return {"audio": 1}
 
     def load_audio(self, filepath: str, device: str) -> TensorAndMetadata:
         """A reference clip as 24 kHz mono float32."""

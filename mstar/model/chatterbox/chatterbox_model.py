@@ -562,7 +562,7 @@ class ChatterboxModel(Model):
     # -----------------------------------------------------------------------
 
     def max_input_files(self) -> dict[str, int]:
-        return {"audio": 1, "image": 0, "video": 0}
+        return {"audio": 1}
 
     def load_audio(self, filepath: str, device: str) -> TensorAndMetadata:
         """Decode a reference clip to 24 kHz mono float32 (the rate S3Gen's

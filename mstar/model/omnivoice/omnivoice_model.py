@@ -363,7 +363,7 @@ class OmniVoiceModel(Model):
 
     def max_input_files(self) -> dict[str, int]:
         # refused before the data worker decodes anything; process_prompt reads only one clip
-        return {"audio": 1, "image": 0, "video": 0}
+        return {"audio": 1}
 
     def process_prompt(
         self,

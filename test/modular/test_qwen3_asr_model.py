@@ -246,7 +246,7 @@ def test_process_prompt_builds_features_and_prompt():
         language="en",
     )
     assert ids_of(other) == model.tokenizer.encode(model.prompt_text(n_tokens, "", "English"))
-    assert model.max_input_files() == {"audio": 1, "image": 0, "video": 0}
+    assert model.max_input_files() == {"audio": 1}
 
     short = model.process_prompt(None, ["audio"], ["text"], {"audio_inputs": [torch.randn(1600)]})
     assert short.new_input_tensors["audio"][0].numel() == 8000  # padded to 0.5 s

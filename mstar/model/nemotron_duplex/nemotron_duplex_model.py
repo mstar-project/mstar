@@ -529,6 +529,10 @@ class NemotronDuplexModel(Model):
         # max_output_tokens is not read: the audio fixes the length
         return frozenset({*SAMPLING_KEYS, "min_p"})
 
+    def max_input_files(self) -> dict[str, int | None]:
+        # The opening request and ClientAudio appends can carry multiple clips.
+        return {"audio": None}
+
     def process_prompt(
         self,
         prompt: str | None,

@@ -341,7 +341,7 @@ class H3Model(Model):
 
     def max_input_files(self) -> dict[str, int]:
         # refused before the data worker decodes anything; process_prompt takes only these
-        return {"image": MAX_KEYFRAMES, "audio": 0, "video": 0}
+        return {"image": MAX_KEYFRAMES}
 
     def load_image(self, filepath: str, device: str) -> TensorAndMetadata:
         """A keyframe as decoded RGB, uint8 ``[3, H, W]``: ``process_prompt`` puts it on the

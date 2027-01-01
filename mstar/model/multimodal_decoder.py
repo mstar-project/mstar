@@ -46,7 +46,6 @@ from mstar.model.keys import KV_CACHE, MIXED, PREFILL_TEXT, SAMPLER
 from mstar.model.multimodal import (
     MEDIA_LAYOUT,
     TEXT,
-    VIDEO,
     MediaEncoder,
     MediaPads,
     MediaRun,
@@ -445,10 +444,9 @@ class MultimodalDecoderModel(Model):
             prompt, input_modalities, tensors, prompt_parts, kwargs.get("input_metadata"),
         )
 
-    def max_input_files(self) -> dict[str, int]:
-        # an attachment no intake takes, refused before any file is decoded
-        taken = {m.modality for m in self.media}
-        return {m: 0 for m in ("image", "audio", VIDEO) if m not in taken}
+    def max_input_files(self) -> dict[str, int | None]:
+        # Only the configured media intakes accept files.
+        return {m.modality: None for m in self.media}
 
     def prompt_layout(self, prompt_in: MediaPrompt) -> dict[str, list]:
         """The prompt's ``MEDIA_LAYOUT``. Always set, so a layout the client

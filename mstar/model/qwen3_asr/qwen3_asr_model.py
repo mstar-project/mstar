@@ -225,8 +225,8 @@ class Qwen3ASRModel(MultimodalDecoderModel):
             prompt += f"{LANGUAGE_PREFIX}{language}{ASR_TEXT_TAG}"
         return prompt + assistant_prefix
 
-    def max_input_files(self) -> dict[str, int]:
-        return {"audio": 1, "image": 0, "video": 0}
+    def max_input_files(self) -> dict[str, int | None]:
+        return {"audio": 1}
 
     def intake(self, prompt, input_modalities, tensors=None, prompt_parts=None, **kwargs):
         """The one clip, checked first, then the prompt around it. The text is

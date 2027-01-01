@@ -231,6 +231,9 @@ class CommandAPlusModel(Model):
             ))
         return self._image_tokens
 
+    def max_input_files(self) -> dict[str, int | None]:
+        return {"image": None}
+
     def process_prompt(
         self, prompt, input_modalities, output_modalities, tensors=None, prompt_parts=None, **kwargs,
     ):

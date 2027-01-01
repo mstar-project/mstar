@@ -82,6 +82,9 @@ class _ListeningModel(StubModel):
                        chunk_policy_factory=lambda: FixedChunkPolicy(chunk_size=1)),
         ])
 
+    def max_input_files(self):
+        return {"audio": None}
+
     def load_audio(self, filepath, device):
         data = torch.frombuffer(bytearray(open(filepath, "rb").read()), dtype=torch.float32)
         return TensorAndMetadata(data=data.clone(), metadata={"sample_rate": 16000})

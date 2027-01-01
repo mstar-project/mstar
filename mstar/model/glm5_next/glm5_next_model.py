@@ -651,10 +651,9 @@ class Glm5NextModel(GlmPrompt, ByteLevelTextOutput, Model):
             self._video_processor = video
         return self._video_processor
 
-    def max_input_files(self) -> dict[str, int]:
-        # an attachment no intake takes, refused before any file is decoded
-        taken = {m.modality for m in self.media}
-        return {m: 0 for m in ("image", "audio", VIDEO) if m not in taken}
+    def max_input_files(self) -> dict[str, int | None]:
+        # Only the configured media intakes accept files.
+        return {m.modality: None for m in self.media}
 
     def load_image(self, filepath: str, device: str) -> TensorAndMetadata:
         """The decoded RGB image, left uint8 ``(C, H, W)`` for the processor (the base class's floats would only

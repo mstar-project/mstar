@@ -21,7 +21,7 @@ class _Model:
         self.barrier = threading.Barrier(expect, timeout=10) if expect > 1 else None
 
     def max_input_files(self):
-        return {}
+        return {"image": None}
 
     def load_image(self, path, device):
         if self.barrier is not None:

@@ -142,10 +142,11 @@ class HiggsAudioModel(MultimodalDecoderModel):
     # -------------------------------------------------------------------
 
     def max_input_files(self) -> dict[str, int]:
-        return {"audio": 1, "image": 0, "video": 0}
+        return {"audio": 1}
 
     def intake(self, prompt, input_modalities, tensors=None, prompt_parts=None, **kwargs):
-        # The reference prompt has room for text and one clip.
+        # the reference prompt has a place for the one clip only: other
+        # attachments are ignored, as they always were
         keep = {TEXT, "audio"}
         return super().intake(
             prompt, [m for m in input_modalities if m in keep], tensors,
