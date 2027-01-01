@@ -25,10 +25,10 @@ import torch
 import triton
 import triton.language as tl
 
+from mstar.engine.resources.attn.kernels import fmha_decode_applies  # noqa: F401  re-exported: its old home
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.kv.cache import kv_planes
 from mstar.engine.resources.kv.config import KVLayout
-from mstar.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -1068,13 +1068,6 @@ class FmhaDecodeWrapper:
             )
             return False
         return True
-
-
-def fmha_decode_applies(device: torch.device) -> bool:
-    """trtllm-gen's fmha kernels are built for Blackwell's compute capability
-    10.x; everything else keeps the paged decode kernel."""
-    capability = current_platform.cuda_capability(device) if device.type == "cuda" else None
-    return capability is not None and capability[0] == 10
 
 
 class FlashInferMixedWrapper:

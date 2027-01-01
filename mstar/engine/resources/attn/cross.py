@@ -11,7 +11,7 @@ from mstar.engine.resources.attn.base import (
     EagerSlotKey,
     PlanCacheKey,
     captured_page_capacity,
-    flashinfer_kwargs,
+    flashinfer_platform_backend,
     refuse_kernel_dtype,
     resolve_attn_backend,
 )
@@ -21,6 +21,7 @@ from mstar.engine.resources.attn.config import (
     CrossAttentionSpec,
     refuse_context_only,
 )
+from mstar.engine.resources.attn.kernels import DecodeKernelChoice, select_decode_kernel
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -42,6 +43,7 @@ from mstar.engine.resources.kv.plan import (
 )
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
 from mstar.engine.resources.step import SlotLease, StepContext
+from mstar.platforms import current_platform
 from mstar.utils.profiler import PhaseLaps
 
 if TYPE_CHECKING:
@@ -94,9 +96,9 @@ class CrossAttentionManager(AttentionResource):
                 device=info.device,
                 dtype=dtype,
                 kv_config=kv_config,
-                **flashinfer_kwargs(
-                    kv_config, spec.config.flashinfer_backend, spec.config.decode_tensor_cores,
-                ),
+                backend=flashinfer_platform_backend(spec.config.flashinfer_backend),
+                # ignored on ROCm; see AttentionManager.build
+                decode_tensor_cores=None if current_platform.is_rocm() else spec.config.decode_tensor_cores,
             )
         if backend == AttnBackend.AITER:
             from mstar.engine.resources.attn.aiter import AiterCrossManager
@@ -310,11 +312,20 @@ class FlashInferCrossManager(CrossAttentionManager):
         dtype: torch.dtype,
         kv_config: PagedKVConfig,
         backend: str = "auto",
-        decode_tensor_cores: bool = True,
+        # None leaves the paged kernel to `select_decode_kernel`; see FlashInferManager
+        decode_tensor_cores: bool | None = True,
     ):
         self._kv_cache_name = kv_cache
         self._query_kv_cache_name = query_kv_cache
-        self._decode_tensor_cores = decode_tensor_cores
+        # one-query rows run a paged decode kernel; this manager has no fmha path
+        if decode_tensor_cores is not None and current_platform.is_rocm():
+            # a flag given here names the kernel on ROCm too, where `select_decode_kernel` ignores a deployment's
+            self._decode_choice = DecodeKernelChoice.from_tensor_cores(decode_tensor_cores)
+        else:
+            self._decode_choice = select_decode_kernel(
+                device, dtype, kv_config, allow_fmha=False, decode_tensor_cores=decode_tensor_cores,
+            )
+        self._decode_tensor_cores = self._decode_choice.use_tensor_cores
         self._context_label = context_label
         self._device = device
         self._dtype = dtype

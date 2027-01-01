@@ -7,8 +7,9 @@ import numpy as np
 import pytest
 import torch
 
+from mstar import platforms
 from mstar.engine.resources.attn import flashinfer as fi_mod
-from mstar.engine.resources.attn import wrappers as wrappers_mod
+from mstar.engine.resources.attn import kernels as kernels_mod
 from mstar.engine.resources.attn.base import AttentionManager
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
@@ -19,6 +20,7 @@ from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
 from mstar.engine.resources.kv.format import KVQuant
 from mstar.engine.resources.kv.plan import PagedIndptrs
 from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
+from mstar.platforms import CudaPlatform
 
 _CUDA = torch.device("cuda")
 _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -30,7 +32,7 @@ _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 )
 def test_guard_is_blackwell_only(monkeypatch, capability, expected):
     monkeypatch.setattr(
-        wrappers_mod, "current_platform",
+        kernels_mod, "current_platform",
         SimpleNamespace(cuda_capability=lambda device=None: capability),
     )
     assert fmha_decode_applies(_CUDA) is expected
@@ -173,7 +175,9 @@ def _manager(monkeypatch, decode_fmha, has_kernel=True, applies=True, dtype=torc
     monkeypatch.setattr(
         fi_mod, "FmhaDecodeWrapper", lambda **kw: _Recorder(has_kernel=has_kernel, **kw),
     )
-    monkeypatch.setattr(fi_mod, "fmha_decode_applies", lambda device: applies)
+    # an NVIDIA process: on ROCm no attention decodes on fmha, whatever the guard says
+    monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
+    monkeypatch.setattr(kernels_mod, "fmha_decode_applies", lambda device: applies)
     config = PagedKVConfig(
         num_layers=1, num_kv_heads=4, head_dim=256, max_seq_len=1024, num_qo_heads=16, dtype=pages, **pool,
     )
@@ -293,7 +297,8 @@ def test_what_the_fmha_kernel_cannot_read_keeps_the_paged_one(monkeypatch, kwarg
 ])
 def test_an_attention_decodes_on_it_unless_the_deployment_turns_it_off(monkeypatch, overrides, kind):
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    monkeypatch.setattr(fi_mod, "fmha_decode_applies", lambda device: True)
+    monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
+    monkeypatch.setattr(kernels_mod, "fmha_decode_applies", lambda device: True)
     monkeypatch.setattr(fi_mod, "FlashInferDecodeWrapper", lambda **kwargs: SimpleNamespace(kind="paged"))
     monkeypatch.setattr(fi_mod, "FmhaDecodeWrapper", lambda **kwargs: SimpleNamespace(
         kind="fmha", has_kernel=lambda *shape: True))

@@ -40,6 +40,7 @@ _OP_MODULES = {
     "moe_decode": "mstar.utils.fused_moe.decode",
     "fp8_linear": "mstar.utils.dense_fp8",
     "ragged_attention": "mstar.engine.resources.attn.ragged.kernels",
+    "flashinfer_decode": "mstar.engine.resources.attn.kernels",
     "rms_norm": "mstar.engine.resources.rms_norm.rms_norm",
     "fused_add_rms_norm": "mstar.engine.resources.rms_norm.rms_norm",
 }

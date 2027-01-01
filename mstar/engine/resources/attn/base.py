@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange, VerifyBackend
+from mstar.engine.resources.attn.kernels import select_decode_kernel
 from mstar.engine.resources.attn.workspace import Workspace, eager_bytes
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -86,8 +87,8 @@ def resolve_attn_backend(
 
         reason = rocm.flashinfer_rocm_unavailable_reason()
         if reason is not None:
-            # here, not in `flashinfer_kwargs`, whose advice to name 'aiter' or 'auto' is for a
-            # config naming 'flashinfer'
+            # here, not in `flashinfer_platform_backend`, whose advice to name 'aiter' or 'auto' is
+            # for a config naming 'flashinfer'
             raise RuntimeError(
                 f"attention backend 'auto' on ROCm runs AMD's FlashInfer build for {flashinfer_for}, "
                 f"which AITER's unified attention can't serve, and that build is not importable "
@@ -158,25 +159,15 @@ def _rocm_paged_backend(page_size: int | None) -> AttnBackend:
     )
 
 
-def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bool | None = None) -> dict:
-    """The FlashInfer managers' platform arguments for a spec naming ``backend``
-    and ``decode_tensor_cores`` (``AttentionConfig``'s choice of decode kernel).
-
-    Where the spec names no decode kernel, the head shape picks. On an H200 the
-    CUDA-core kernel is usually the faster one with one or two query heads per
-    KV head, and the tensor-core kernel with more.
+def flashinfer_platform_backend(backend: str) -> str:
+    """The FlashInfer backend a spec naming ``backend`` plans on, on this platform.
 
     On ROCm only AMD's FlashInfer build runs. Its ``auto`` can't use an AITER
     kernel at page 128 (it falls back to fa2 after a failed attempt, or gathers
-    per token for prefill), so ``auto`` is pinned to fa2 there. Decode skips
-    tensor cores, the faster path on ROCm, for the GQA groups that kernel
-    dispatches, whatever the spec asked for.
+    per token for prefill), so ``auto`` is pinned to fa2 there.
     """
-    group = kv_config.num_qo_heads // kv_config.num_kv_heads
     if not current_platform.is_rocm():
-        if decode_tensor_cores is None:
-            decode_tensor_cores = group > 2
-        return {"backend": backend, "decode_tensor_cores": decode_tensor_cores}
+        return backend
     from mstar.engine.resources.attn import aiter as rocm
 
     reason = rocm.flashinfer_rocm_unavailable_reason()
@@ -186,10 +177,28 @@ def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bo
             f"(amd-flashinfer), which is not importable ({reason}); name backend "
             "'aiter' or 'auto' instead"
         )
-    return {
-        "backend": "fa2" if backend == "auto" else backend,
-        "decode_tensor_cores": group not in rocm.FLASHINFER_ROCM_DECODE_GROUPS,
-    }
+    return "fa2" if backend == "auto" else backend
+
+
+def flashinfer_kwargs(
+    kv_config: KVConfig, backend: str, decode_tensor_cores: bool | None = None, *,
+    device: torch.device | None = None, dtype: torch.dtype | None = None,
+) -> dict:
+    """The FlashInfer managers' platform arguments for a spec naming ``backend``
+    and ``decode_tensor_cores``: the backend as `flashinfer_platform_backend`
+    resolves it, and whether one-token rows decode on tensor cores
+    (`select_decode_kernel`, which owns that rule). A kernel table is read only
+    for a ``device``, under ``dtype`` (the pool's by default, else bf16).
+    """
+    backend = flashinfer_platform_backend(backend)
+    choice = select_decode_kernel(
+        torch.device("cpu") if device is None else device,
+        dtype or kv_config.dtype or torch.bfloat16,
+        kv_config,
+        allow_fmha=False,
+        decode_tensor_cores=decode_tensor_cores,
+    )
+    return {"backend": backend, "decode_tensor_cores": choice.use_tensor_cores}
 
 
 # backends whose kernels take 16-bit floats only: FlashInfer, and FlashAttention-3
@@ -522,9 +531,13 @@ class AttentionManager(AttentionResource):
                 device=info.device,
                 dtype=dtype,
                 kv_config=kv_config,
+                backend=flashinfer_platform_backend(flashinfer_backend),
                 splits=spec.config.splits,
                 max_rows_in_combined=info.max_rows_in_combined,
                 sliding_window=spec.config.sliding_window,
+                # as the deployment set them: the manager picks its decode kernels (`select_decode_kernel`).
+                # On ROCm the deployment's paged kernel is ignored, so the GQA group or a table picks.
+                decode_tensor_cores=None if current_platform.is_rocm() else spec.config.decode_tensor_cores,
                 decode_fmha=spec.config.decode_fmha,
                 layers=spec.config.layers,
                 sm_scale=spec.config.sm_scale,
@@ -534,9 +547,6 @@ class AttentionManager(AttentionResource):
                 block_queries=spec.config.block_queries,
                 # A draft launch reads the pool's pages even where the attention overrides its own dtype.
                 node_dtype=info.compute_dtype,
-                **flashinfer_kwargs(
-                    kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
-                ),
             )
 
         if backend == AttnBackend.AITER:
