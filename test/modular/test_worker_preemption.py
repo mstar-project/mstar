@@ -148,7 +148,7 @@ def _preempting(case: str = "deciding kv pool", in_flight: tuple[str, ...] = ())
     kv = _pool()
     _running(kv, "r", 5, arrival=None if case == "no arrival" else 1)
     _running(kv, "v", 5, arrival=2)
-    kv._decides = kv.admission._decides = case != "a pool that doesn't decide"
+    kv.admission.decides = case != "a pool that doesn't decide"
     reason = _step(kv, "r", 1).reason
     w = _worker(kv)
     w.pipeline.in_flight_rids.update(in_flight)

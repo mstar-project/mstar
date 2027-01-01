@@ -338,7 +338,7 @@ def test_a_request_holding_a_served_walk_in_its_lease_isnt_chosen():
 
     kv.admission.preempt("o", 1, [RID], [], droppable=lambda rid: False)
     # the older request's growth evicts the pages only the index holds
-    kv._evict(len(kv._index.evictable()))
+    kv.evict(len(kv._index.evictable()))
     answers += [node.walk(IMAGE_WALK, IMAGE), node.walk(TEXT_WALK, len(TAIL))]
 
     assert answers == [len(TEXT), IMAGE, 4 * PAGE_SIZE - len(TEXT) - IMAGE], "a move released the served walk's KV"
@@ -356,7 +356,7 @@ def test_a_request_whose_probe_holds_a_lease_isnt_chosen():
     node.runner.remove_request("seed")
 
     kv.admission.preempt("o", 1, [RID], [], droppable=lambda rid: False)
-    kv._evict(len(kv._index.evictable()))
+    kv.evict(len(kv._index.evictable()))
     node.walk(TEXT_WALK, len(TEXT))
 
     assert node.rope.position(RID, "main") == len(TEXT), "the walk wrote past where its probe had moved the counter"
@@ -1071,8 +1071,8 @@ def test_a_drop_of_a_request_sharing_cached_window_pages_keeps_the_count_and_its
 
 
 def test_lent_hits_on_a_window_pool_respects_missing_window_pages_and_hit_unit():
-    """A dropped request's `_lent_hits` counts only first-group pages up to the longest hit boundary whose window
-    pages exist and that aligns with `_hit_unit`, so returning requests are never under-reserved."""
+    """A dropped request's `PrefixCache.lent_hits` counts only first-group pages up to the longest hit boundary whose
+    window pages exist and that aligns with `hit_unit`, so returning requests are never under-reserved."""
     # Case 1: missing window page caps lent hits below the held full pages.
     kv = _cached_window_manager()
     tokens = list(range(100))
@@ -1081,15 +1081,15 @@ def test_lent_hits_on_a_window_pool_respects_missing_window_pages_and_hit_unit()
         prefix_keys={"main": _keys(tokens)},
         kv_layout={"main": StreamLayout(spans=(PrefixSpan(100, 100, WALK),), keyed_spans=1)},
     ))
-    kv._root_chain(kv._streams["v"]["main"].chain)
+    kv.prefix_cache.root_chain(kv._streams["v"]["main"].chain)
     # a holds all 6 full pages (tokens 0-96) and window pages 9-12 (72-100); remove window page 10 (80-88) from index.
     rooted = kv._streams["v"]["main"].chain.rooted
-    kv._index._remove(kv._index.page_for(kv._window_key(rooted[kv._ends_on(1, 10)], 1, 10)))
-    assert kv._lent_hits("v", manager_mod.Dropped(returns=10, held=100)) == 5, (
+    kv._index._remove(kv._index.page_for(kv.prefix_cache._window_key(rooted[kv.prefix_cache._ends_on(1, 10)], 1, 10)))
+    assert kv.prefix_cache.lent_hits("v", manager_mod.Dropped(returns=10, held=100)) == 5, (
         "lent_hits counted full page 5 whose window page 10 was missing"
     )
 
-    # Case 2: non-divisible _hit_unit=24 (page_size=12, window_page=8) floors lent hits to 2 full pages (24), not 3.
+    # Case 2: non-divisible hit_unit=24 (page_size=12, window_page=8) floors lent hits to 2 full pages (24), not 3.
     import torch
 
     from mstar.engine.resources.kv.config import PagedKVConfig
@@ -1115,9 +1115,9 @@ def test_lent_hits_on_a_window_pool_respects_missing_window_pages_and_hit_unit()
     kv2.ingest_request("a", KVReqConfig(prefix_keys={"main": k2}, kv_layout=layout2))
     _grow_kv(kv2, "a", 40)
     kv2.ingest_request("v", KVReqConfig(prefix_keys={"main": k2}, kv_layout=layout2))
-    kv2._root_chain(kv2._streams["v"]["main"].chain)
-    assert kv2._lent_hits("v", manager_mod.Dropped(returns=6, held=40)) == 2, (
-        "lent_hits counted 3 full pages (36 tokens) instead of flooring to _hit_unit=24 (2 full pages)"
+    kv2.prefix_cache.root_chain(kv2._streams["v"]["main"].chain)
+    assert kv2.prefix_cache.lent_hits("v", manager_mod.Dropped(returns=6, held=40)) == 2, (
+        "lent_hits counted 3 full pages (36 tokens) instead of flooring to hit_unit=24 (2 full pages)"
     )
 
 
@@ -2117,7 +2117,7 @@ def test_a_failed_reload_puts_a_request_back_from_the_host_on_the_host_again():
 def test_an_offload_outside_preemption_reloads_as_before(decides):
     kv = _pool()
     kv._cpu_pool = host._HostPool(64)
-    kv._decides = kv.admission._decides = decides
+    kv.admission.decides = decides
     _running(kv, "r", 5, arrival=1)
     _request(kv, "w", 8, arrival=0)
     _ready(kv, "w")
@@ -2316,8 +2316,8 @@ def test_a_request_the_full_host_cant_cover_turns_guaranteed_at_that_page_and_is
 
 
 def test_a_request_the_full_host_turns_guaranteed_before_it_adopts_its_lease_grows_within_its_allotment():
-    """`cover_move` left the lease's lent pages out of the allotment it guaranteed, and `_adopt` took them off again,
-    so x took room g's guarantee covered."""
+    """`cover_move` left the lease's lent pages out of the allotment it guaranteed, and the admit that converts the
+    lease took them off again, so x took room g's guarantee covered."""
     kv = _pool()
     kv._cpu_pool = host._HostPool(4)
     tokens = list(range(3 * PAGE_SIZE))

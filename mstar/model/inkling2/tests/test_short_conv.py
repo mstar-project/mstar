@@ -16,6 +16,7 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
+from mstar.engine.resources.kv.prefix_cache import PrefixCache
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
 from mstar.engine.resources.recurrent.short_conv import address as conv_slots
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
@@ -317,6 +318,23 @@ def test_a_prompt_restored_from_its_snapshot_runs_as_its_cold_run(ring, length):
         assert torch.equal(cache[hit, :, q % ring], cache[cold, :, q % ring])
 
 
+class _Keys(PrefixCache):
+    """Answers for the prompts given to `_Chains.add`."""
+
+    def keyed_label(self, rid, node_name, graph_walk):
+        return "main" if rid in self._kv.keys else None
+
+    def chain_key(self, rid, label, pages):
+        keys = self._kv.keys.get(rid, [])
+        return keys[pages - 1] if 0 < pages <= len(keys) else None
+
+    def chain_keys(self, rid, label, pages):
+        return self._kv.keys.get(rid, [])[:pages]
+
+    def keyed_walks(self, label):
+        return frozenset({"prefill"})
+
+
 class _Chains(KVManager):
     """A KV cache that holds every whole page of each prompt given to `add`, and saves the pool's states beside them."""
 
@@ -327,6 +345,7 @@ class _Chains(KVManager):
             name="kv", joint_comm_group=None, transfer_engine_info=None, device=torch.device(device),
             dtype=torch.float32,
         )
+        self.prefix_cache = _Keys(self)
         self.enable_prefix_cache(b"root")
         self.keys: dict[str, list[bytes]] = {}
 
@@ -337,19 +356,6 @@ class _Chains(KVManager):
             if self._index.page_for(key) is None:
                 self._index.insert(key, *self._arena.acquire(1), parent)
             parent = self._index.page_for(key)
-
-    def keyed_label(self, rid, node_name, graph_walk):
-        return "main" if rid in self.keys else None
-
-    def chain_key(self, rid, label, pages):
-        keys = self.keys.get(rid, [])
-        return keys[pages - 1] if 0 < pages <= len(keys) else None
-
-    def chain_keys(self, rid, label, pages):
-        return self.keys.get(rid, [])[:pages]
-
-    def keyed_walks(self, label):
-        return frozenset({"prefill"})
 
 
 class _Served:
@@ -493,7 +499,7 @@ def test_a_hit_served_through_the_step_inputs_runs_as_its_cold_run(monkeypatch):
     x, extras = _bf16(g, n, 2 * KV + HID, device=device), _extras(g, n, True, device)
     pos = torch.cat([torch.arange(9), torch.arange(length)]).to(device)
     cold = served.step({"o": 9, "a": length}, "prefill", pos, x, extras)
-    assert served.pool._states.find(served.chains.chain_key("a", "main", 1)) is not None
+    assert served.pool._states.find(served.chains.prefix_cache.chain_key("a", "main", 1)) is not None
 
     assert served.prompt("b", ids, hit=length - 1) == page
     rest = slice(9 + page, n)

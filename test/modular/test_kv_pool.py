@@ -6,8 +6,8 @@ import sys
 sys.path.insert(0, ".")
 
 from mstar.engine.resources.kv.arena import new_page_arena
-from mstar.engine.resources.kv.manager import CacheStream
 from mstar.engine.resources.kv.pool import Pool
+from mstar.engine.resources.kv.stream import CacheStream
 
 PAGES = 16
 

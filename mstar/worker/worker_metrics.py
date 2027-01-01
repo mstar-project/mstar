@@ -93,7 +93,7 @@ class WorkerMetrics:
         self._prefix_tokens = engine.prefix_tokens
         self._prefix_base: dict[str, tuple[int, int]] | None = None
         # `_preemptions`: the worker's counts per node.
-        # `_preemption_base`, `_rebuild_base`: those counts, and each cache's rebuild_pages, at start_counting().
+        # `_preemption_base`, `_rebuild_base`: those counts, and each prefix cache's rebuild_pages, at start_counting().
         self._preemptions = preemptions
         self._preemption_base: dict[str, tuple] = {}
         self._rebuild_base: list[dict[str, int]] = []
@@ -142,7 +142,7 @@ class WorkerMetrics:
         self._counting_since = time.perf_counter()
         self._prefix_base = dict(self._prefix_tokens())
         self._preemption_base = {node: astuple(counts) for node, counts in self._preemptions.items()}
-        self._rebuild_base = [dict(cache.rebuild_pages) for _, _, cache in self._kv]
+        self._rebuild_base = [dict(cache.prefix_cache.rebuild_pages) for _, _, cache in self._kv]
         self._spec_base = {node: _spec_values(spec) for node, spec in self._specs.items()}
         self._spec_position_base = {node: spec.accepted_per_position().tolist() for node, spec in self._specs.items()}
         self._transfers = self._enable_transfers()
@@ -204,7 +204,7 @@ class WorkerMetrics:
                     for counter, now, then in zip(self._preemption_counters, astuple(counts), base, strict=True):
                         counter.set((node,), now - then)
             for (_, _, cache), base in zip(self._kv, self._rebuild_base, strict=True):
-                for node, pages in list(cache.rebuild_pages.items()):
+                for node, pages in list(cache.prefix_cache.rebuild_pages.items()):
                     if node in self.components:
                         self._rebuild_pages.set((node,), pages - base.get(node, 0))
             for node, spec in self._specs.items():

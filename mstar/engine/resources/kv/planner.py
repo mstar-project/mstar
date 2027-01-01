@@ -25,7 +25,7 @@ from mstar.engine.resources.step import Segment, StepContext
 from mstar.utils.knobs import kv_pinned_indptrs
 
 if TYPE_CHECKING:
-    from mstar.engine.resources.kv.manager import CacheStream
+    from mstar.engine.resources.kv.stream import CacheStream
 
 
 class _ReadonlyPlan(NamedTuple):

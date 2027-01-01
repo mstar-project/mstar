@@ -212,8 +212,8 @@ Paths are on `main`; grep the symbol if a file has moved.
   `offload`/`reload`. Resources pre-plan step N+1 during step N (`supports_preplan`); one that copies
   H2D into fixed buffers sets `force_double_buffer`. Sizing goes in the config's `resources:`
   overrides.
-- Kinds: paged KV (`kv/`) with prefix caching (`kv/prefix_index.py`), CPU offload
-  (`kv/cpu_page_pool.py`), bounded and ring KV (`kv/bounded`, `kv/ring`); attention managers
+- Kinds: paged KV (`kv/`) with prefix caching (`kv/prefix_cache.py`,
+  `kv/prefix_index.py`), CPU offload (`kv/cpu_page_pool.py`), bounded and ring KV (`kv/bounded`, `kv/ring`); attention managers
   (`attn/`); linear-attention state (`linear_attn/`); recurrent state (`recurrent/pool.py`);
   positions; samplers; norm workspaces; resident tables (`resident.py`: per-request device rows a
   captured step reads and advances itself).

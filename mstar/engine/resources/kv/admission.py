@@ -133,7 +133,7 @@ class KVAdmission:
         self._overrides = kv._overrides
         self._nodes = nodes
         self._leads = leads
-        self._decides = decides
+        self.decides = decides
         self._check = check
         # the loops that grow KV on ``nodes`` in a walk this worker runs, set by the worker
         self.local_loops: Collection[str] = frozenset()
@@ -195,7 +195,7 @@ class KVAdmission:
         A request that can't fit even in an empty pool fails here, and not after
         waiting behind every request ahead of it.
         """
-        if not self._decides or (rid in self._pool.allotments and rid not in self.asks):
+        if not self.decides or (rid in self._pool.allotments and rid not in self.asks):
             return None
         with self._lock:
             failed = self._ask(rid)
@@ -460,7 +460,7 @@ class KVAdmission:
     # Room
 
     def _return_uses_kept(self, rid: str) -> bool:
-        return self._decides and rid in self._passers and rid in self.asks and self._oldest_return(rid)
+        return self.decides and rid in self._passers and rid in self.asks and self._oldest_return(rid)
 
     def room_for(self, rid: str, passing: bool = False, reclaim: bool = True) -> int:
         """The room ``rid`` may take past what its allotment holds back from borrowers. A guaranteed request that holds
@@ -562,7 +562,7 @@ class KVAdmission:
         self._pool.classify(rid, guaranteed=True)
         if self._cpu_pool is not None:
             self._cpu_pool.unreserve(rid)
-            if self._decides:
+            if self.decides:
                 self._cpu_pool.count_guaranteed(rid)
 
     def _flip(self, rid: str, pages: int) -> None:
@@ -637,7 +637,7 @@ class KVAdmission:
     def ran_short(self, rid: str, pages_short: int, flip: bool) -> None:
         """Record for `preempt` that a grant for ``rid`` was short of ``pages_short`` pages, or, with ``flip``, of the
         pages that turning ``rid`` guaranteed takes."""
-        if self._decides:
+        if self.decides:
             room = self.room_for(rid)
             self._ran_short[rid] = ShortGrant(room, room + pages_short, flip)
 
@@ -665,7 +665,7 @@ class KVAdmission:
 
         None when this rank doesn't decide, or when ``newer`` is None, for a request the conductor gave no number.
         """
-        if not self._decides or newer is None:
+        if not self.decides or newer is None:
             return None
         with self._lock:
             room = self.room_for(rid)
@@ -726,7 +726,7 @@ class KVAdmission:
 
     def any_stalled(self) -> bool:
         """Whether `make_room` may have a request to move. Read without the lock."""
-        return self._decides and bool(self._stalled)
+        return self.decides and bool(self._stalled)
 
     def stalled_moves(self, droppable: Callable[[str], bool]) -> StalledMoves:
         """What `make_room` can move. Until this changes, `make_room` gives the same answer for a refusal whose mark
@@ -749,7 +749,7 @@ class KVAdmission:
         off the device for ``mark.rid``, a waiting request the room doesn't fit, and earmark what they free for it. It
         takes that room as their moves land, once the room covers all it asks for. No victims once the room fits
         ``mark.rid``, and None when the pool doesn't decide, ``mark.rid`` no longer asks, or no such moves cover it."""
-        if not self._decides:
+        if not self.decides:
             return None
         with self._lock:
             stalled = self._movers(mark.rid, newer, older, running=False)
@@ -913,7 +913,7 @@ class KVAdmission:
                 # Rank 0 alone admits it, since another rank can hold other room as the move lands there, as when a
                 # window's commit frees pages at another point of the step. The engine journals the move ahead of the
                 # admit.
-                if self._decides and self._admit(earmark.rid, pages):
+                if self.decides and self._admit(earmark.rid, pages):
                     self._stalled.add(earmark.rid)
             else:
                 granted = min(earmark.pages - earmark.granted, freed)

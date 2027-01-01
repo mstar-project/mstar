@@ -539,7 +539,7 @@ class KVCache:
         self._check_ungrouped("copy_slots")
         # Index with slices rather than tensors. Slices need no copy from the host,
         # so the copy doesn't wait on the stream. Logical slots: only one rank caches
-        # an image end (`KVManager._cache_image_end`), so no placed pool reaches here.
+        # an image end (`PrefixCache._cache_image_end`), so no placed pool reaches here.
         if self.layout is KVLayout.NHD:  # [layer, page, K/V, token, ...]
             self.tensor[:, dst_page, :, :end] = self.tensor[:, src_page, :, :end]
         else:  # [layer, page, token, ...]

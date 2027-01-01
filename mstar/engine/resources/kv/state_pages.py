@@ -14,6 +14,7 @@ may still save one further on.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -22,7 +23,10 @@ import torch
 from mstar.utils.h2d import PinnedStager
 
 if TYPE_CHECKING:
+    from mstar.engine.resources.kv.arena import PageArena
+    from mstar.engine.resources.kv.host_writes import HostWrites
     from mstar.engine.resources.kv.manager import KVManager
+    from mstar.engine.resources.kv.prefix_index import PrefixIndex
 
 
 class StateHold(NamedTuple):
@@ -36,8 +40,12 @@ class StatePages:
     """One recurrent pool's saved states. ``rows`` are one slot's tensors, which fix a state's size, and `save` and
     `load` take a slot's in the same order. Entries go by the names `filed` and `unfiled` give."""
 
-    def __init__(self, kv: KVManager, name: str, rows: Sequence[torch.Tensor]):
+    def __init__(self, kv: KVManager, lock: threading.RLock, name: str, rows: Sequence[torch.Tensor]):
         self._kv = kv
+        self._lock = lock
+        self._arena: PageArena | None = None
+        self._index: PrefixIndex | None = None
+        self._host_writes: HostWrites | None = None
         self._suffix = f"/{name}".encode()
         pool = kv.kv_cache.tensor
         num_layers, page_bytes = pool.shape[0], pool[:, 0].nbytes
@@ -60,6 +68,9 @@ class StatePages:
         # the leases, by request and the page that stands for the state
         self.held: dict[tuple[str, int], StateHold] = {}
 
+    def reopen(self, arena: PageArena, index: PrefixIndex | None, host_writes: HostWrites | None) -> None:
+        self._arena, self._index, self._host_writes = arena, index, host_writes
+
     def filed(self, key: bytes) -> bytes:
         """The name of the state at the KV page ``key`` names."""
         return key + self._suffix
@@ -70,12 +81,12 @@ class StatePages:
 
     def find(self, key: bytes) -> list[int] | None:
         """The pages of the state filed at the KV page ``key`` names."""
-        with self._kv._lock:
-            return self._kv._index.entry(self.filed(key))
+        with self._lock:
+            return self._index.entry(self.filed(key))
 
     def longest(self, keys: Sequence[bytes]) -> int:
         """How many of ``keys``, a prompt's page keys, a hit can cover: up to the last one a state is filed at."""
-        page_for = self._kv._index.page_for
+        page_for = self._index.page_for
         return next((n for n in range(len(keys), 0, -1) if page_for(keys[n - 1] + self._suffix) is not None), 0)
 
     # Leases, which keep a state from eviction until it is loaded
@@ -84,13 +95,13 @@ class StatePages:
         """`longest`, and the pages of the state there, held for ``rid``. 0 and None when there is no state, or when
         holding it would take pages that other requests are owed."""
         kv = self._kv
-        with kv._lock:
+        with self._lock:
             length = self.longest(keys)
             pages = self.find(keys[length - 1]) if length else None
             if pages is None:
                 return 0, None
             charged = min(len(pages), kv.spare_allotment(rid, length))
-            lent = pages[0] not in kv._index.evictable()
+            lent = pages[0] not in self._index.evictable()
             if not lent and len(pages) - charged > max(0, kv.admission.unowed_pages()):
                 return 0, None
             self.hold(rid, pages, charged, lent)
@@ -98,19 +109,19 @@ class StatePages:
 
     def hold(self, rid: str, pages: list[int], charged: int, lent: bool = False) -> None:
         """Lease the state, as `StateHold` says."""
-        with self._kv._lock:
+        with self._lock:
             self.held[rid, pages[0]] = StateHold(charged, lent)
-            self._kv._arena.retain(pages[:1])
+            self._arena.retain(pages[:1])
             if not lent:
                 self._kv.pool.hold_state(rid, charged)
 
     def release(self, rid: str, pages: list[int], again: bool = False) -> None:
         """End the lease. The request's allotment gives up the state's pages. It keeps them when the request will lease
         a state ``again``, unless another request still holds pages this one paid for."""
-        with self._kv._lock:
+        with self._lock:
             charged, lent = self.held.pop((rid, pages[0]))
-            self._kv._arena.release(pages[:1])
-            gives_up = not again or (not lent and pages[0] not in self._kv._index.evictable())
+            self._arena.release(pages[:1])
+            gives_up = not again or (not lent and pages[0] not in self._index.evictable())
             self._kv.pool.drop_state(rid, 0 if lent else charged, charged if gives_up else 0)
 
     def holds(self, rid: str) -> bool:
@@ -121,25 +132,25 @@ class StatePages:
     def reserve(self, name: bytes) -> list[int] | None:
         """Take pages for the state ``name``, evicting older entries, or None when requests hold too much of the pool.
         Pages an earlier writer left under ``name`` are taken over."""
-        kv, index, arena, n = self._kv, self._kv._index, self._kv._arena, self.pages_each
-        with kv._lock:
+        index, arena, n = self._index, self._arena, self.pages_each
+        with self._lock:
             pages = index.entry(name)
             if pages is None:
                 if arena.num_free + len(index.evictable()) < n:
                     return None
                 if arena.num_free < n:
-                    kv._evict(n - arena.num_free)
+                    self._kv.evict(n - arena.num_free)
                 pages = arena.acquire(n)
-                if kv._host_writes is not None:
-                    kv._host_writes.keep_off_host(name)
+                if self._host_writes is not None:
+                    self._host_writes.keep_off_host(name)
                 index.insert(name, pages[0], rest=pages[1:])
                 arena.release(pages[:1])
             return pages
 
     def save(self, name: bytes, pages: list[int], rows: Sequence[torch.Tensor]) -> None:
         """Copy a slot's ``rows`` to the pages, unless eviction has taken them."""
-        with self._kv._lock:
-            if self._kv._index.entry(name) != pages:
+        with self._lock:
+            if self._index.entry(name) != pages:
                 return
             for part, row in zip(self._parts, rows, strict=True):
                 part.copy_(row)
@@ -147,55 +158,54 @@ class StatePages:
 
     def can_file(self, key: bytes) -> bool:
         """Whether the KV page ``key`` names is cached."""
-        with self._kv._lock:
-            return self._kv._index.page_for(key) is not None
+        with self._lock:
+            return self._index.page_for(key) is not None
 
     def file(self, name: bytes, pages: list[int], key: bytes) -> bool:
         """Move the state ``name`` to the KV page ``key`` names. False when eviction took it, or when that page isn't
         cached or has a state already, which leaves ``name`` to eviction."""
-        kv, index = self._kv, self._kv._index
-        with kv._lock:
+        index = self._index
+        with self._lock:
             parent = index.page_for(key)
             if index.entry(name) != pages or parent is None or self.find(key) is not None:
                 return False
             index.rename(name, self.filed(key), parent)
-            if kv._host_writes is not None:
-                kv._host_writes.evicted([name])
+            if self._host_writes is not None:
+                self._host_writes.evicted([name])
             return True
 
     def copy_to_host(self, name: bytes) -> None:
         """Queue the filed state ``name`` for its copy to the host, if it's still cached."""
-        writes = self._kv._host_writes
-        with self._kv._lock:
-            if writes is not None and self._kv._index.page_for(name) is not None:
+        writes = self._host_writes
+        with self._lock:
+            if writes is not None and self._index.page_for(name) is not None:
                 writes.queue(name)
 
     def touch(self, pages: list[int]) -> None:
-        with self._kv._lock:
-            self._kv._index.touch(pages[:1])
+        with self._lock:
+            self._index.touch(pages[:1])
 
     def leave_behind(self, key: bytes, pages: list[int]) -> None:
         """Evict the state at the KV page ``key`` names before any other, now that the prompt it served has saved one
         further on. It keeps its place where something else cached continues from that page too: another prompt, or
         the reply that the next turn of a chat changed."""
-        kv, index = self._kv, self._kv._index
-        with kv._lock:
+        index = self._index
+        with self._lock:
             page = index.page_for(key)
             if page is None or self.find(key) != pages:
                 return
-            states = [entry for states in kv._states.values() if (entry := states.find(key)) is not None]
-            if index.children(page) - len(states) <= 1:
+            filed = sum(states.find(key) is not None for states in self._kv.prefix_cache.states.values())
+            if index.children(page) - filed <= 1:
                 index.put_first(pages[0])
-                if kv._host_writes is not None:
-                    kv._host_writes.put_first(self.filed(key))
+                if self._host_writes is not None:
+                    self._host_writes.put_first(self.filed(key))
 
     def drop(self, name: bytes, pages: list[int]) -> None:
         """Evict the state, if ``pages`` still hold it and nothing has leased it."""
-        kv = self._kv
-        with kv._lock:
-            kv._index.drop([(name, pages[0])])
-            if kv._host_writes is not None and kv._index.entry(name) is None:
-                kv._host_writes.evicted([name])
+        with self._lock:
+            self._index.drop([(name, pages[0])])
+            if self._host_writes is not None and self._index.entry(name) is None:
+                self._host_writes.evicted([name])
 
     # Copies are queued on the caller's stream
 

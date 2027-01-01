@@ -21,7 +21,7 @@ from mstar.api_server.request_types import APIServerMessage, RequestComplete, Re
 from mstar.communication.wire import _TYPE_TO_TAG, WireError, decode, encode
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.resources.base import CachedSnapshot
-from mstar.engine.resources.kv.manager import Lease
+from mstar.engine.resources.kv.stream import Lease
 from mstar.graph.base import GraphEdge, TensorPointerInfo
 from mstar.graph.loop_indices import NestedLoopIndices
 from mstar.profile.format import GraphTiming, RxInfo, TxInfo

@@ -10,7 +10,7 @@ import torch
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.engine import ForwardPassInfoWrapper
 from mstar.engine.resources import SamplingReqConfig
-from mstar.engine.resources.kv.manager import SpanCursor
+from mstar.engine.resources.kv.stream import SpanCursor
 from mstar.engine.state import Layout
 from mstar.model.base import LabelLayout, Span
 from mstar.model.submodule_base import InputMetadata

@@ -189,7 +189,7 @@ def test_a_layout_reaches_its_streams_as_footprints(tmp_path, monkeypatch, prefi
     kv.ingest_request("r", cfg)
 
     assert kv._streams["r"]["main"].footprint == -(-(PROMPT + 30) // PS)
-    assert kv._ensure_label("r", "uncond").footprint == -(-(10 + 2 * 40 + 7) // PS)
+    assert kv.ensure_label("r", "uncond").footprint == -(-(10 + 2 * 40 + 7) // PS)
 
 
 class _NamesNoCheckpoint(_Model):

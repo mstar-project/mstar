@@ -10,7 +10,7 @@ from mstar.engine.resources.kv.cache import held_pages
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
 
 if TYPE_CHECKING:
-    from mstar.engine.resources.kv.manager import CacheStream
+    from mstar.engine.resources.kv.stream import CacheStream
 
 
 @dataclass(slots=True)

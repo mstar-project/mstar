@@ -29,8 +29,10 @@ from mstar.api_server.data_worker import PreprocessWorkerThread
 from mstar.engine.resources import StepContext
 from mstar.engine.resources.base import KeyedWalks, Rebuild
 from mstar.engine.resources.kv import manager as manager_mod
+from mstar.engine.resources.kv import prefix_cache as prefix_cache_mod
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PrefixSpan, StreamLayout
-from mstar.engine.resources.kv.manager import KVManager, SpanCursor
+from mstar.engine.resources.kv.prefix_cache import PrefixCache
+from mstar.engine.resources.kv.stream import SpanCursor
 from mstar.engine.resources.position.config import PositionStep
 from mstar.engine.resources.step import Segment, SubmoduleStep
 from mstar.model.base import KVLabel, LabelLayout, PrefixKeys, Span
@@ -233,10 +235,10 @@ def test_a_whole_row_the_cache_holds_moves_the_counter_past_its_spans():
     cursor = SpanCursor(spans)
     step = cursor.next_step(IMAGE_WALK)
 
-    served = KVManager._answer("main", cursor, step, 32)
+    served = PrefixCache._answer("main", cursor, step, 32)
 
     assert (len(step), served.tokens, served.position) == (2, 32, 11), "an item moves it by its advance, not its slots"
-    assert KVManager._answer("main", cursor, step, 16).position == 0
+    assert PrefixCache._answer("main", cursor, step, 16).position == 0
 
 
 def test_a_row_the_layout_does_not_add_up_to_ends_the_chain():
@@ -454,10 +456,11 @@ def test_a_walk_is_served_whole_only_up_to_where_the_lease_holds_the_window():
     dropped at the image keeps the text it wrote rather than failing the request."""
     node = _Node([list(range(1, 33)), IMAGE, TAIL], window=32)
     kv, chain = node.kv, node.stream.chain
-    kv._root_chain(chain)
+    kv.prefix_cache.root_chain(chain)
     g, group = kv._windows[0]
     last = 32 // group.page_size - 1
-    kv._index._remove(kv._index.page_for(kv._window_key(chain.rooted[kv._ends_on(g, last)], g, last)))
+    key = kv.prefix_cache._window_key(chain.rooted[kv.prefix_cache._ends_on(g, last)], g, last)
+    kv._index._remove(kv._index.page_for(key))
 
     assert node.walk(TEXT_WALK, 32) == PAGE_SIZE
     node.probe(IMAGE_WALK, IMAGE + 1)
@@ -471,10 +474,11 @@ def test_a_walk_after_walks_served_inside_a_page_is_served_whole_though_the_leas
     its end is lost."""
     node = _Node([TEXT, 12, list(range(100, 150))], window=32)
     kv, chain = node.kv, node.stream.chain
-    kv._root_chain(chain)
+    kv.prefix_cache.root_chain(chain)
     g, group = kv._windows[0]
     last = 32 // group.page_size - 1
-    kv._index._remove(kv._index.page_for(kv._window_key(chain.rooted[kv._ends_on(g, last)], g, last)))
+    key = kv.prefix_cache._window_key(chain.rooted[kv.prefix_cache._ends_on(g, last)], g, last)
+    kv._index._remove(kv._index.page_for(key))
 
     assert [node.walk(TEXT_WALK, len(TEXT)), node.walk(IMAGE_WALK, 12)] == [len(TEXT), 12]
 
@@ -535,7 +539,8 @@ def test_a_missed_probe_asked_again_hashes_nothing_and_is_served_what_was_cached
     node.runner.ingest_request("first", {"kv": _config([TEXT, IMAGE, ASK])})
     for walk, length in _walks([TEXT, IMAGE, ASK]):
         node.step("first", length, walk)
-    monkeypatch.setattr(manager_mod, "fingerprint", lambda *fields: pytest.fail("a second probe hashed its keys again"))
+    for module in (manager_mod, prefix_cache_mod):
+        monkeypatch.setattr(module, "fingerprint", lambda *_: pytest.fail("a second probe hashed its keys again"))
 
     answers = [node.walk(walk, length) for walk, length in _walks([TEXT, IMAGE])]
 

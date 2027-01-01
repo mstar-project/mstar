@@ -13,8 +13,8 @@ from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.engine.resources import PositionStep, StepContext, StepRunner
 from mstar.engine.resources.base import CachedPrefix
 from mstar.engine.resources.kv.config import PrefixSpan
-from mstar.engine.resources.kv.manager import SpanCursor
 from mstar.engine.resources.kv.plan import KVPlanOutputs
+from mstar.engine.resources.kv.stream import SpanCursor
 from mstar.engine.resources.position.config import PositionConfig
 from mstar.engine.resources.position.manager import RopeManager
 from mstar.engine.state.adapters import kv_layouts

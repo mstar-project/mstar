@@ -17,8 +17,9 @@ sys.path.insert(0, ".")
 from mstar.engine.resources.kv import arena as arena_mod  # noqa: E402
 from mstar.engine.resources.kv import manager as manager_mod  # noqa: E402
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig  # noqa: E402
-from mstar.engine.resources.kv.manager import CacheStream, KVManager  # noqa: E402
+from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import KVPlanOutputs, PinnedIndexRing  # noqa: E402
+from mstar.engine.resources.kv.stream import CacheStream  # noqa: E402
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(

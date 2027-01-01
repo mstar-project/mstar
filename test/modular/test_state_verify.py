@@ -89,13 +89,10 @@ class _StubKV:
     def __init__(self, keyed=()):
         self.pages = torch.zeros(LAYERS, SLOTS, 2, HEADS, DIM)
         self.corrections = []
-        self.keyed = frozenset(keyed)
+        self.prefix_cache = SimpleNamespace(keyed_walks=lambda label: frozenset(keyed))
 
     def layer_view(self, i):
         return self.pages[i]
-
-    def keyed_walks(self, label):
-        return self.keyed
 
     def write_kv(self, k, v, layer_idx=None, label=None, tokens=None):
         self.pages[layer_idx, :k.shape[0], 0] = k
@@ -1215,13 +1212,10 @@ class _StubHoledKV:
         self.pages = torch.zeros(LAYERS, SLOTS, 1, RANK + adapters.HOLE_SLOT)
         self.written = 0
         self.deferred = []
-        self.keyed = frozenset(keyed)
+        self.prefix_cache = SimpleNamespace(keyed_walks=lambda label: frozenset(keyed))
 
     def layer_view(self, i):
         return self.pages[i]
-
-    def keyed_walks(self, label):
-        return self.keyed
 
     def write_kv(self, k, v=None, layer_idx=None, label=None, tokens=None):
         self.pages[layer_idx, :k.shape[0], 0] = k
