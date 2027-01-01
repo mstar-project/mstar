@@ -108,6 +108,39 @@ fn an_assistant_refusal_is_read_as_its_text() {
 }
 
 #[test]
+fn a_part_the_models_own_prompt_reads_reaches_it() {
+    let chat = |adapter: &dyn OpenAIAdapter, role: &str, part: &str| {
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"hi"}},{{"role":"{role}","content":[{part}]}}]}}"#
+        );
+        let req: ChatCompletionRequest = serde_json::from_str(&body).unwrap();
+        adapter
+            .chat_args(&req, Path::new("/unused"), false)
+            .map(|args| args.model_kwargs["messages"][1]["content"][0].to_string())
+    };
+    let reference = r#"{"type":"tool_reference","name":"f"}"#;
+    let output = r#"{"tool_call_id":"c","output":"x"}"#;
+    for part in [reference, output] {
+        assert_eq!(chat(&GlmChat, "tool", part).as_deref(), Ok(part));
+        assert!(chat(&GlmChat, "user", part).is_err(), "{part}");
+    }
+    for part in [
+        r#"{"type":"input_text","text":"a"}"#,
+        r#"{"type":"thinking","thinking":"a"}"#,
+        r#"{"type":"tool_error","text":"a"}"#,
+        r#"{"type":null,"text":"a"}"#,
+        r#"{"text":"a"}"#,
+    ] {
+        assert_eq!(chat(&InklingChat, "user", part).as_deref(), Ok(part));
+    }
+    assert!(chat(&InklingChat, "user", reference).is_err());
+    let refusal = r#"{"type":"refusal","refusal":"No."}"#;
+    for adapter in [&GlmChat as &dyn OpenAIAdapter, &InklingChat] {
+        assert_eq!(chat(adapter, "assistant", refusal).as_deref(), Ok(r#"{"type":"text","text":"No."}"#));
+    }
+}
+
+#[test]
 fn malformed_text_and_media_url_parts_are_refused() {
     for body in [
         r#"[{"role":"user","content":[{"type":"text","text":123}]}]"#,

@@ -101,6 +101,14 @@ fn image_markers(messages: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// A part only Inkling's prompt reads (`_inkling_prompt_reads`).
+fn prompt_reads(_role: &str, part: &Value) -> bool {
+    part.as_object().is_some_and(|p| match p.get("type") {
+        None | Some(Value::Null) => true,
+        Some(kind) => ["input_text", "thinking", "tool_error"].iter().any(|k| kind == k),
+    })
+}
+
 pub struct InklingChat;
 
 impl OpenAIAdapter for InklingChat {
@@ -126,12 +134,8 @@ impl OpenAIAdapter for InklingChat {
         upload_dir: &Path,
         _allow_remote: bool,
     ) -> Result<SubmitArgs, String> {
-        // flatten_messages refuses a tool turn; the prompt takes each turn's role
-        // from template_messages below, so the base checks read a tool result as user text
-        let mut checked = req.clone();
-        for m in checked.messages.iter_mut().filter(|m| m.role == "tool") {
-            m.role = "user".to_string();
-        }
+        // the prompt takes each turn from template_messages below, so the base checks read a copy
+        let checked = checked_request(req, prompt_reads);
         let images = serves_images()?;
         let mut args = llm_chat(&checked, upload_dir, images)?;
         let mut saved = crate::SavedUploads::new(upload_dir);

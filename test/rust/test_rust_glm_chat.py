@@ -206,6 +206,16 @@ GLM_CASES = {
         {"role": "user", "content": "hi"}, {"role": "assistant", "tool_calls": [{"id": "x"}]}]},
     "role-function": {"model": "glm52", "messages": [{"role": "function", "content": "x"},
                                                       {"role": "user", "content": "hi"}]},
+    # a tool search's result and several calls' outputs, which only the template reads, and only in a tool turn
+    "tool-references": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}, {
+        "role": "tool", "content": [{"type": "tool_reference", "name": "get_weather"}]}], "tools": [WEATHER]},
+    "tool-outputs": {"model": "glm5_next", "messages": [{"role": "user", "content": "hi"}, {
+        "role": "tool", "content": [{"tool_call_id": "a", "output": "x"}, {"tool_call_id": "b", "output": "y"}]}]},
+    "tool-reference-in-a-user-turn": {"model": "glm52", "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "hi"}, {"type": "tool_reference", "name": "get_weather"}]}]},
+    "assistant-refusal": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}, {
+        "role": "assistant", "content": [{"type": "refusal", "refusal": "No."}, {"type": "refusal", "refusal": None}]},
+        {"role": "user", "content": "why?"}]},
     "image": {"model": "glm5_next", "messages": [{"role": "user", "content": [
         {"type": "text", "text": "what is this?"},
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}}]}]},

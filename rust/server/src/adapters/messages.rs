@@ -97,6 +97,26 @@ pub fn flatten_messages(
     Ok((text, saved.keep(), input_modalities, parts))
 }
 
+/// `req` as [`flatten_messages`] checks it for a model whose prompt reads the messages
+/// itself: a tool turn, which it refuses, as user text, and without the parts
+/// `prompt_reads` (role, part) says only that prompt reads (`_checked_messages` in
+/// `api_server/openai/adapters.py`).
+pub(super) fn checked_request(
+    req: &ChatCompletionRequest,
+    prompt_reads: fn(&str, &Value) -> bool,
+) -> ChatCompletionRequest {
+    let mut checked = req.clone();
+    for m in &mut checked.messages {
+        if let Some(Content::Parts(parts)) = &mut m.content {
+            parts.retain(|p| !prompt_reads(&m.role, p));
+        }
+        if m.role == "tool" {
+            m.role = "user".to_string();
+        }
+    }
+    checked
+}
+
 pub(super) fn add_file(
     parts: &mut Vec<Part>,
     file_paths: &mut BTreeMap<String, Vec<String>>,

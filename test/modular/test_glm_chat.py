@@ -551,6 +551,41 @@ def test_an_agent_turn_with_a_tool_result_reaches_the_template(model, tmp_path):
     assert mk["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
 
 
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+@pytest.mark.parametrize("content", [
+    [{"type": "tool_reference", "name": "get_weather"}],  # a tool search's result
+    [{"tool_call_id": "call_1", "output": "sunny"}, {"tool_call_id": "call_2", "output": "12:00"}],
+])
+def test_a_tool_result_only_the_templates_read_reaches_them(model, content, tmp_path):
+    messages = [{"role": "user", "content": "weather in Paris?"}, {"role": "tool", "content": content}]
+    args = adapters.get_adapter(model).chat_to_request(_chat(messages=messages), tmp_path, LIMITS)
+    assert args.model_kwargs["messages"] == messages
+    messages[1]["role"] = "user"  # the templates read it in a tool turn only
+    with pytest.raises(ValueError, match="content part's type"):
+        adapters.get_adapter(model).chat_to_request(_chat(messages=messages), tmp_path, LIMITS)
+
+
+@pytest.mark.parametrize("model", ["glm52", "inkling2_mini"])
+def test_an_assistants_refusal_reaches_the_prompt_as_text(model, tmp_path):
+    req = _chat(messages=[
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": "No."}, {"type": "refusal", "refusal": None}]},
+        {"role": "user", "content": "why?"},
+    ])
+    mk = adapters.get_adapter(model).chat_to_request(req, tmp_path, LIMITS).model_kwargs
+    assert mk["messages"][1] == {"role": "assistant", "content": [{"type": "text", "text": "No."}]}
+
+
+@pytest.mark.parametrize("part", [
+    {"type": "input_text", "text": "a"}, {"text": "a"}, {"type": None, "text": "a"},
+    {"type": "thinking", "thinking": "a"}, {"type": "tool_error", "text": "a"},
+])
+def test_a_part_only_inklings_prompt_reads_reaches_it(part, tmp_path):
+    messages = [{"role": "user", "content": [{"type": "text", "text": "hi"}, part]}]
+    args = adapters.get_adapter("inkling2_mini").chat_to_request(_chat(messages=messages), tmp_path, LIMITS)
+    assert args.model_kwargs["messages"] == messages
+
+
 @pytest.mark.parametrize("value", [None, 0, ""])
 def test_a_falsy_enable_thinking_turns_thinking_off(value, tmp_path):
     # the GLM-5.2 template reads truthiness: its prompt ends in <think></think>

@@ -57,7 +57,7 @@ print(reply.choices[0].message.content)
 - The `model` field is read only when the deployment serves LoRA adapters, where it names one ([LoRA adapters](/models/lora)).
 - The OpenAI column of the [model matrix](/models#matrix) lists the routes each model serves. A route the model does not serve answers 404, so use `/generate` or the SDK for it.
 - A field that is not an OpenAI field (`top_k`, `repetition_penalty`, a model's own knob) goes in `extra_body` and reaches the model as `model_kwargs` ([Generation parameters](/reference/generation-parameters)).
-- A chat message can hold `text`, `image_url`, `video_url`, `audio_url` and `input_audio` parts, and an assistant message also `refusal`. A part of another type gets a 400.
+- A chat message can hold `text`, `image_url`, `video_url`, `audio_url` and `input_audio` parts, and an assistant message also `refusal`. A part of another type gets a 400, unless the model's own prompt reads it: GLM reads `tool_reference` and `output` tool results, and Inkling `input_text`, `thinking` and `tool_error` parts.
 - Media references (`image_url` parts, a video route's `image` or `video`) are data URLs. An `http(s)` URL is fetched only when the server sets `MSTAR_ALLOW_REMOTE=1`.
 - Image and video results come back inline as `b64_json`, and `response_format: "url"` is refused.
 

@@ -63,6 +63,15 @@ CASES = {
     "parallel-off": _chat(tools=[WEATHER], parallel_tool_calls=False),
     "template-kwargs": _chat(chat_template_kwargs={"reasoning_effort": "high"}),
     "stop-strings": _chat(stop=["END", "\n\n"]),
+    # parts only the prompt reads, and a refusal, which it reads as text
+    "prompt-parts": {"model": MODEL, "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "input_text", "text": "a"}, {"text": "b"},
+                                     {"type": None, "text": "c"}]},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "d"}, {"type": "refusal", "refusal": "No."},
+                                          {"type": "refusal", "refusal": ""}]},
+        {"role": "tool", "content": [{"type": "tool_error", "text": "e"}]}]},
+    "unknown-part": {"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "hi"}, {"type": "file", "file": {"file_id": "f"}}]}]},
     # a developer turn's tools, which the prompt declares, and an open final turn
     "continued-with-developer-tools": {"model": MODEL, "messages": [
         {"role": "developer", "content": "French.", "tools": [TIME]}, {"role": "user", "content": "hi"},

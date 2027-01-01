@@ -168,12 +168,8 @@ impl OpenAIAdapter for GlmChat {
         upload_dir: &Path,
         _allow_remote: bool,
     ) -> Result<SubmitArgs, String> {
-        // flatten_messages refuses a tool turn; the template takes each turn's role
-        // from template_messages below, so the base checks read a tool result as user text
-        let mut checked = req.clone();
-        for m in checked.messages.iter_mut().filter(|m| m.role == "tool") {
-            m.role = "user".to_string();
-        }
+        // the template takes each turn from template_messages below, so the base checks read a copy
+        let checked = checked_request(req, prompt_reads);
         let mut args = text_only_chat(&checked, upload_dir)?;
         // as TextChatAdapter normalizes, before the template switches leave the
         // top level: a flat `enable_thinking: 0` is refused there
@@ -421,10 +417,18 @@ pub fn tool_parameters(tools: &Value) -> Result<Offered, String> {
     Ok(Offered { params, names })
 }
 
+/// A tool result only GLM's templates read (`_glm_prompt_reads`): a tool search's
+/// references, or one of several calls' outputs.
+fn prompt_reads(role: &str, part: &Value) -> bool {
+    role == "tool"
+        && (part.get("type").is_some_and(|t| t == "tool_reference") || part.get("output").is_some())
+}
+
 /// The messages as the templates read them (`glm_chat.template_messages`): a
 /// call's `arguments` text checked and passed on as text, which the renderer
 /// reads (`multimodal.glm_messages`), no null fields (GLM-5.2's template
-/// prints `None`), and `developer` turns in the role `developer` names (GLM's
+/// prints `None`), an assistant's refusal part as text (no template reads
+/// one), and `developer` turns in the role `developer` names (GLM's
 /// templates have no such role; Inkling's prompt reads a developer turn's tools).
 pub fn template_messages(
     messages: &[crate::protocol::ChatMessage],
@@ -452,7 +456,16 @@ pub fn template_messages(
                 msg.insert("content".to_string(), Value::from(s.as_str()));
             }
             Some(Content::Parts(parts)) => {
-                msg.insert("content".to_string(), Value::Array(parts.clone()));
+                let mut parts = parts.clone();
+                if role == "assistant" {
+                    let refusal = |p: &Value| p.get("type").is_some_and(|t| t == "refusal");
+                    // an empty one is no text, as in flatten_messages
+                    parts.retain(|p| !refusal(p) || p.get("refusal").is_some_and(truthy));
+                    for p in parts.iter_mut().filter(|p| refusal(p)) {
+                        *p = serde_json::json!({"type": "text", "text": p["refusal"]});
+                    }
+                }
+                msg.insert("content".to_string(), Value::Array(parts));
             }
         }
         for (k, v) in m.extra.iter().filter(|(_, v)| !v.is_null()) {
