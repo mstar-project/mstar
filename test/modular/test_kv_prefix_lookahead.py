@@ -167,7 +167,7 @@ def test_the_admission_estimate_counts_the_pages_the_hit_takes(lookahead, prompt
         seq_len=96, latest_kv_transfer_info=PEER, page_indices=list(range(6)),
     )}) if read_in else None
     kv.ask("reader", NODE, WALK)
-    assert kv._hit("reader", NODE, WALK, published)[0] == whole
+    assert kv._hit("reader", kv.admission.asks["reader"], NODE, WALK, published)[0] == whole
 
 
 @pytest.mark.parametrize("lookahead, lent", [(0, 3), (1, 2)])

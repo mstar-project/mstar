@@ -43,8 +43,8 @@ from mstar.engine.engine import Engine, PagedKVCache
 from mstar.engine.resources import Residency
 from mstar.engine.resources.admission import Admission
 from mstar.engine.resources.base import Resource
+from mstar.engine.resources.kv.admission import Victims
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PrefixSpan, StreamLayout
-from mstar.engine.resources.kv.manager import Victims
 from mstar.engine.resources.runner import StepRunner
 from mstar.engine.resources.step import ASKS, Segment
 from mstar.graph.base import GraphEdge, GraphNode, Loop
@@ -148,7 +148,7 @@ def _preempting(case: str = "deciding kv pool", in_flight: tuple[str, ...] = ())
     kv = _pool()
     _running(kv, "r", 5, arrival=None if case == "no arrival" else 1)
     _running(kv, "v", 5, arrival=2)
-    kv._decides = case != "a pool that doesn't decide"
+    kv._decides = kv.admission._decides = case != "a pool that doesn't decide"
     reason = _step(kv, "r", 1).reason
     w = _worker(kv)
     w.pipeline.in_flight_rids.update(in_flight)
@@ -322,19 +322,19 @@ def test_a_request_that_can_only_wait_waits_and_is_logged(caplog):
     with caplog.at_level(logging.WARNING, logger="mstar.worker.admission"):
         kv, w = _preempting("nothing to drop")
 
-    assert _returns(kv) == ["r"] and "r" in kv._allotments and not _held(w)
+    assert _returns(kv) == ["r"] and "r" in kv.pool.allotments and not _held(w)
     assert "r waits for" in caplog.text, "a request that can only wait left no line"
 
 
 def test_a_wait_for_no_page_is_logged_as_a_wait_to_turn_guaranteed(caplog, monkeypatch):
-    """`KVManager.preempt` has a request that ran short turning guaranteed wait for 0 pages while borrowers hold the
+    """`KVAdmission.preempt` has a request that ran short turning guaranteed wait for 0 pages while borrowers hold the
     room it needs, and tries no move for it. Its line said it waited because no move would cover its shortage."""
     kv = _pool()
     _running(kv, "r", 5, arrival=1)
     _running(kv, "v", 5, arrival=2)
     reason = _step(kv, "r", 1).reason
     w = _worker(kv)
-    monkeypatch.setattr(kv, "preempt", lambda *args: Victims([], [], [], waits=0, queued=True))
+    monkeypatch.setattr(kv.admission, "preempt", lambda *args: Victims([], [], [], waits=0, queued=True))
     batch = ScheduledBatch(node_name=NODE, graph_walk="decode", request_to_worker_graph={"r": 0})
 
     with caplog.at_level(logging.WARNING, logger="mstar.worker.admission"):
@@ -355,7 +355,7 @@ def test_a_wait_to_turn_guaranteed_and_a_wait_for_pages_dont_hide_each_other(cap
     w = _worker(kv)
     w.engine_manager.get_engine(NODE).readmit_request = lambda node, rid: None
     answers = iter([Victims([], [], [], waits=n, queued=True) for n in waits])
-    monkeypatch.setattr(kv, "preempt", lambda *args: next(answers))
+    monkeypatch.setattr(kv.admission, "preempt", lambda *args: next(answers))
     batch = ScheduledBatch(node_name=NODE, graph_walk="decode", request_to_worker_graph={"r": 0})
 
     with caplog.at_level(logging.WARNING, logger="mstar.worker.admission"):
@@ -382,14 +382,14 @@ def test_a_newer_request_that_wrote_nothing_gives_back_its_allotment_before_an_o
     kv = _pool(growth_room=False)
     _running(kv, "r", 5, arrival=1)
     _request(kv, "n", 5, arrival=2)
-    assert _ready(kv, "n") and kv._allotments["n"].remaining == 5
+    assert _ready(kv, "n") and kv.pool.allotments["n"].remaining == 5
     reason = _step(kv, "r", 1).reason
     w = _worker(kv)
     batch = ScheduledBatch(node_name=NODE, graph_walk="decode", request_to_worker_graph={"r": 0})
 
     w.pipeline._handle_admit_failure(batch, _refused(batch, reason))
 
-    assert kv.residency("r") is Residency.RESIDENT and "n" not in kv._allotments, (
+    assert kv.residency("r") is Residency.RESIDENT and "n" not in kv.pool.allotments, (
         "the older decode dropped itself while a newer request that hadn't prefilled kept its allotment")
 
 
@@ -581,7 +581,7 @@ def test_a_request_its_moves_admitted_starts_while_an_older_return_holds_its_poo
     w = _worker(kv)
     w._rebuilds._kept[NODE]["w"] = _kept(3 * PAGE_SIZE)
     w.preemption.make_room()
-    assert kv.residency("w") is Residency.DROPPED and "b" in kv._allotments
+    assert kv.residency("w") is Residency.DROPPED and "b" in kv.pool.allotments
     _drop(kv, "a")
     _remove(kv, "x")
 
@@ -607,7 +607,7 @@ def test_an_older_return_moves_a_request_its_moves_admitted_while_it_waits_for_a
     w = _worker(kv)
     w._rebuilds._kept[NODE]["w"] = _kept(3 * PAGE_SIZE)
     w.preemption.make_room()
-    assert kv.residency("w") is Residency.DROPPED and "b" in kv._allotments
+    assert kv.residency("w") is Residency.DROPPED and "b" in kv.pool.allotments
     _drop(kv, "a")
     _remove(kv, "x")
     _remove(kv, "w")
@@ -619,7 +619,7 @@ def test_an_older_return_moves_a_request_its_moves_admitted_while_it_waits_for_a
     started += _runner(kv).admit_waiting(lambda rid, node: None)
 
     assert (NODE, "a") in started and (NODE, "f") in started, "a waited for b's pages, b for f, and f for a"
-    assert "b" in kv._asks, "b gave back its allotment and asks again"
+    assert "b" in kv.admission.asks, "b gave back its allotment and asks again"
 
 
 def test_make_room_walks_again_only_once_a_refusal_or_a_request_it_could_move_changes():
@@ -639,8 +639,8 @@ def test_make_room_walks_again_only_once_a_refusal_or_a_request_it_could_move_ch
     _runner(kv).readmit("r", NODE)
     assert not _admitted(kv, "o")
     w = _worker(kv)
-    walked, make_room = [], kv.make_room
-    kv.make_room = lambda *args: walked.append(args[0].rid) or make_room(*args)
+    walked, make_room = [], kv.admission.make_room
+    kv.admission.make_room = lambda *args: walked.append(args[0].rid) or make_room(*args)
     w.preemption.make_room()
     assert walked == ["o", "r"] and kv.residency("r") is Residency.RESIDENT
     walked.clear()
@@ -684,10 +684,10 @@ def test_make_room_walks_again_once_a_running_request_lets_go_of_a_page_a_waitin
     w._rebuilds._kept[NODE]["s"] = _kept(4 * PAGE_SIZE)
     w.preemption.make_room()
     assert kv.residency("s") is Residency.RESIDENT and not _admitted(kv, "o")
-    room = kv._room()
+    room = kv.pool.room()
 
     _remove(kv, "h")
-    assert kv._room() == room
+    assert kv.pool.room() == room
     w.preemption.make_room()
 
     assert kv.residency("s") is Residency.DROPPED, "o waited though moving s would now let it in"
@@ -795,7 +795,7 @@ def test_a_request_on_the_host_without_a_step_of_its_own_holds_back_no_newer_req
     _request(kv, "x", 2, arrival=3)
 
     assert _ready(kv, "x"), "x waited behind v on the host"
-    assert kv.is_offloaded("v") and "v" in kv._allotments, "v wasn't admitted ahead of x"
+    assert kv.is_offloaded("v") and "v" in kv.pool.allotments, "v wasn't admitted ahead of x"
 
 
 def test_a_request_back_from_the_host_that_gives_back_its_allotment_waits_as_a_return():
@@ -817,7 +817,7 @@ def test_a_request_back_from_the_host_that_gives_back_its_allotment_waits_as_a_r
 
     w.pipeline._handle_admit_failure(batch, _refused(batch, reason))
 
-    assert "v" not in kv._allotments, "v kept the allotment r's shortage asked it to give back"
+    assert "v" not in kv.pool.allotments, "v kept the allotment r's shortage asked it to give back"
     assert _returns(kv) == ["v"] and not _queue(kv), "v waits in the queue, though it is on the host"
 
 
@@ -859,7 +859,7 @@ def test_a_pool_reserves_growth_only_for_the_loops_its_worker_runs(walks, loops)
     kv = _pool()
     model = SimpleNamespace(kv_labels=lambda: {"kv": {"main": KVLabel(growth=(("decode", "decode"),))}})
     _worker(kv)._set_kv_writes(model, walks)
-    assert kv.local_loops == loops, "a guaranteed request would reserve growth its worker never runs"
+    assert kv.admission.local_loops == loops, "a guaranteed request would reserve growth its worker never runs"
 
 
 def test_a_node_that_writes_none_of_a_requests_labels_leaves_it_preemptible():

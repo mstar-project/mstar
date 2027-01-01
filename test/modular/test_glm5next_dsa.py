@@ -404,7 +404,7 @@ def test_a_request_waits_for_room_while_another_finishes():
     assert model.rebuild_policies() == {}
     engine, _, _ = _engine(long_context=True, pages=8)  # 7 request pages of 8 tokens beside the sink
     # the loops that grow the pool's streams on this worker, which the worker sets from the walks it runs
-    engine._resources[KV_CACHE].local_loops = {"decode_loop"}
+    engine._resources[KV_CACHE].admission.local_loops = {"decode_loop"}
     prompts = {rid: torch.randint(0, 250, (20,)) for rid in "ab"}
     for rid in "ab":  # each grows into 20 + 16 rows: 5 pages
         engine.add_request(rid, {SAMPLER: SamplingReqConfig(temperature=0.0), KV_CACHE: _serving_kv(model, 20, 17)})

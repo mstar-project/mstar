@@ -168,7 +168,7 @@ def test_a_guaranteed_request_has_room_for_every_verify_step():
     cfg.max_chunk_tokens = {"walk": 16}
     kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=torch.device("cpu"),
                    dtype=torch.float32)
-    kv.local_loops = {"loop"}
+    kv.admission.local_loops = {"loop"}
     # as `Rewind.rows` lays a verified stream out: a block, and the next one already in flight
     layout = StreamLayout((PrefixSpan(96, 96, "walk"),), growth=(("loop", 1),), scratch=Rewind.scratch(4))
     kv.ingest_request("r", KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": 14}, rebuildable=False))
@@ -180,7 +180,7 @@ def test_a_guaranteed_request_has_room_for_every_verify_step():
         ctx = StepContext(("r",), walk, 0, False)
         ctx.chunk_tokens_after, ctx.reserve_whole_prefill = {"r": after}, ALL_SET
         assert kv.admit(step, ctx).ok
-        held, allotted = kv._held("r"), kv._allotments["r"].pages
+        held, allotted = kv.pool.held("r"), kv.pool.allotments["r"].pages
         assert held <= allotted, f"a step holds {held} pages, and the request was allotted {allotted}"
         kv.plan(step, ctx)
         kv.commit(step, ctx)

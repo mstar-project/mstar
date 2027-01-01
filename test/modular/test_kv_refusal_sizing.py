@@ -466,6 +466,6 @@ def test_a_run_counts_the_room_other_requests_allotments_leave():
 
     mgr.ingest_request("p")
     mgr.ask("p", "n", "w")
-    mgr._asks["p"] = 9
+    mgr.admission.asks["p"] = 9
     assert mgr.reserve("p", "n", "w", None) is None
     assert mgr.max_repeats(step, ctx) == 1

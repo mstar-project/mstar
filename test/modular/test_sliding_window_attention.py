@@ -379,7 +379,7 @@ class SlidingWindowTests(unittest.TestCase):
         kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
                        transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
                        device=torch.device("cpu"), dtype=torch.float32)
-        kv.local_loops = {"loop"}
+        kv.admission.local_loops = {"loop"}
         layout = StreamLayout((PrefixSpan(48, 48, "walk"),), growth=(("loop", 1),))
         names = (f"r{i}" for i in itertools.count())
 

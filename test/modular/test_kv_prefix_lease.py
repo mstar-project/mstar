@@ -553,7 +553,7 @@ def test_repeats_of_one_cached_prompt_on_a_window_pool_fit_the_capture_bound():
     pool holds; a captured wrapper's index buffer holds them all (it was once sized by the pool)."""
     from mstar.engine.resources.attn.base import captured_page_capacity
 
-    # room for the window pages they share too, which each repeat rolls out into pages of its own (`_shared`)
+    # room for the window pages they share too, which each repeat rolls out into pages of its own (`Pool.shared`)
     kv = _window_manager(max_num_pages=20)
     shared = list(range(8 * PAGE_SIZE))
     rids = [f"r{i}" for i in range(10)]
@@ -591,21 +591,21 @@ def test_a_repeat_on_a_window_pool_takes_the_window_pages_the_first_request_left
 
 @pytest.mark.parametrize("removed", ["b", "a"])
 def test_a_removed_holder_gives_back_the_room_kept_for_the_window_pages_two_streams_hold(removed):
-    """b leases the window pages a still holds, so the pool keeps room for the second holder (`_shared`). Removing
+    """b leases the window pages a still holds, so the pool keeps room for the second holder (`Pool.shared`). Removing
     either, b before admit converts its lease, gives that room back."""
     kv = _window_manager()
     tokens = list(range(100))
     _write(kv, "a", tokens)
-    room = kv._room()
+    room = kv.pool.room()
     kv.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
     assert kv.resolve_cached_prefix("b", NODE, WALK, ARNodeInputs(input_seq_len=100)).tokens == 96
-    assert kv._room() < room, "b leases none of the window pages a holds"
+    assert kv.pool.room() < room, "b leases none of the window pages a holds"
 
     kv.remove_request(removed)
 
     kv.assert_pages_conserved()
     if removed == "b":
-        assert kv._room() == room, "the pool still keeps room for window pages only a holds"
+        assert kv.pool.room() == room, "the pool still keeps room for window pages only a holds"
 
 
 def test_a_window_page_missing_from_the_cache_moves_the_hit_back_below_it():
@@ -652,7 +652,7 @@ class _Capping(StubResource):
     # the lease ends at 96 and holds the window of tokens 72-96, but the index still holds 56-80's
     (_Holding(80), None, 80, None, 0),
     # and a still holds 72-96's, so the cut gives back the room kept for b's holding them, but the page of 72-80,
-    # which it takes again, keeps room for b's second hold (`_shared`)
+    # which it takes again, keeps room for b's second hold (`Pool.shared`)
     (_Holding(80), None, 80, "a", 1),
     # c holds 56-80's, which the cut takes again, so the pool keeps room for each of b's holds on them
     (_Holding(80), None, 80, "c", 3),
@@ -660,7 +660,7 @@ class _Capping(StubResource):
     (_Capping(80), 8, 64, None, 0),
 ], ids=["declined", "shorter", "shorter_while_held", "shorter_beside_a_holder", "capped"])
 def test_a_window_lease_cut_below_its_end_serves_what_the_index_holds_there(other, gone, served, holder, shared):
-    """``shared`` is `_shared` once the cut has taken the pages the index holds there."""
+    """``shared`` is `Pool.shared` once the cut has taken the pages the index holds there."""
     kv = _window_manager()
     tokens = list(range(100))
     _write(kv, "a", tokens)
@@ -677,7 +677,7 @@ def test_a_window_lease_cut_below_its_end_serves_what_the_index_holds_there(othe
 
     matched = runner.resolve_cached_prefix("b", NODE, WALK, inputs)
     runner.apply_cached_prefix("b", NODE, WALK, inputs, matched)
-    assert kv._shared == shared
+    assert kv.pool.shared == shared
     _grow(kv, "b", 100 - matched.tokens)
 
     assert matched.tokens == served
@@ -796,7 +796,9 @@ def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
     kv.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
     kv._root_chain(kv._streams["b"]["main"].chain)
     kv.ask("b", NODE, WALK)
-    assert kv._hit("b", NODE, WALK, None)[0] == 4, "snapshot truncation skipped checking window pages at 80"
+    assert kv._hit("b", kv.admission.asks["b"], NODE, WALK, None)[0] == 4, (
+        "snapshot truncation skipped checking window pages at 80"
+    )
 
     # Case 2: non-divisible _hit_unit=24 (page_size=12, window_page=8); snapshot cap of 3 pages (36) realigns to 24.
     cfg = PagedKVConfig(
@@ -818,7 +820,9 @@ def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
     kv2.ingest_request("b", KVReqConfig(prefix_keys={"main": k2}, kv_layout=_layout(len(t2))))
     kv2._root_chain(kv2._streams["b"]["main"].chain)
     kv2.ask("b", NODE, WALK)
-    assert kv2._hit("b", NODE, WALK, None)[0] == 2, "snapshot truncation did not realign to _hit_unit"
+    assert kv2._hit("b", kv2.admission.asks["b"], NODE, WALK, None)[0] == 2, (
+        "snapshot truncation did not realign to _hit_unit"
+    )
 
 
 # ── what is done with the lock down ─────────────────────────────────────

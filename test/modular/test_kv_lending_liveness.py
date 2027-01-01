@@ -1,7 +1,7 @@
-"""Every request finishes on a pool where guaranteed requests lend what they haven't written (`KVManager._borrowable`).
+"""Every request finishes on a pool where guaranteed requests lend what they haven't written (`Pool.borrowable`).
 
 A preemptible request that no drop can free and the host can't take whole may have to turn guaranteed
-(`KVManager._cover_move`), which takes room no one lends, so only a request a drop can always take off the device
+(`KVAdmission.cover_move`), which takes room no one lends, so only a request a drop can always take off the device
 borrows. The drivers here run requests the way the worker does: a readiness check for every row on every pass, one step
 for every ready row (or one per row), a refused step rolled back whole and its rows asked again, the refused row
 preempted and its moves made, then `make_room`.
@@ -24,8 +24,8 @@ from test_resident_delta import _admits, _ingest, _pool_rank, _rebuilds_none
 
 from mstar.engine.resources.base import MoveKind
 from mstar.engine.resources.kv import manager as manager_mod
+from mstar.engine.resources.kv.admission import ShortGrant, Victims
 from mstar.engine.resources.kv.config import KVStep, PagedKVConfig
-from mstar.engine.resources.kv.manager import ShortGrant, Victims
 from mstar.engine.resources.runner import StepRunner
 from mstar.engine.resources.step import ASKS, Segment
 from mstar.testing_utils.resource import StubResource
@@ -130,10 +130,10 @@ def _drive(kv, rows: dict[str, _Row], arrivals=(), batched: bool = True, passes:
             rid = outcome.reason.request_id
             victims = _preempt(kv, rid, outcome.reason.pages_short, _droppable(kv))
             if victims is not None and not (victims.to_host or victims.to_drop or victims.to_ask or victims.queued):
-                state = (rid, kv._room(), kv._borrowable, tuple((r, row.left) for r, row in rows.items()))
+                state = (rid, kv.pool.room(), kv.pool.borrowable, tuple((r, row.left) for r, row in rows.items()))
                 assert state != last_empty, (
                     f"pass {n}: {rid} ran short again with nothing moved since preempt answered that the room "
-                    f"covers its grant: room {kv._room()}, lent {kv._borrowable}, asks {kv._asks}"
+                    f"covers its grant: room {kv.pool.room()}, lent {kv.pool.borrowable}, asks {kv.admission.asks}"
                 )
                 last_empty = state
             progressed |= _move(kv, victims, rid, rows)
@@ -142,8 +142,9 @@ def _drive(kv, rows: dict[str, _Row], arrivals=(), batched: bool = True, passes:
         progressed |= _move(kv, _make_room(kv, _droppable(kv)), "make_room", rows)
         idle = 0 if progressed or arrivals else idle + 1
         assert idle < 30, (
-            f"stalled at pass {n} with {({rid: row.left for rid, row in rows.items()})} left: asks {kv._asks}, "
-            f"room {kv._room()}, lent {kv._borrowable}, kept {kv._kept} for {kv._keeper}, "
+            f"stalled at pass {n} with {({rid: row.left for rid, row in rows.items()})} left: "
+            f"asks {kv.admission.asks}, room {kv.pool.room()}, lent {kv.pool.borrowable}, "
+            f"kept {kv.admission._kept} for {kv.admission._keeper}, "
             f"request pages {kv.config.request_pages}"
         )
     raise AssertionError(f"not done after {passes} passes")
@@ -161,12 +162,14 @@ def _lender_and_borrower(host_pages: int = 1):
 def test_only_a_request_a_drop_can_always_take_off_the_device_borrows():
     kv = _lender_and_borrower(host_pages=8)
     _running(kv, "r", 1, arrival=2, decodes=2 * PAGE_SIZE)
-    assert kv._borrowable == 6
+    assert kv.pool.borrowable == 6
 
-    assert kv._room_for("p") == kv._room(), "p, which may have to turn guaranteed, borrows what g lends"
-    assert kv._room_for("r") == kv._room() + kv._borrowable, "r, which a drop frees, doesn't borrow what g lends"
-    assert kv._cpu_pool.reserve("p", kv._footprint("p"))
-    assert kv._room_for("p") == kv._room(), "p borrows what g lends once the host sets its footprint aside"
+    assert kv.admission.room_for("p") == kv.pool.room(), "p, which may have to turn guaranteed, borrows what g lends"
+    assert kv.admission.room_for("r") == kv.pool.room() + kv.pool.borrowable, (
+        "r, which a drop frees, doesn't borrow what g lends"
+    )
+    assert kv._cpu_pool.reserve("p", kv.admission.footprint("p"))
+    assert kv.admission.room_for("p") == kv.pool.room(), "p borrows what g lends once the host sets its footprint aside"
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -174,18 +177,18 @@ def test_a_request_that_turns_guaranteed_asks_for_no_page_its_lender_lent(batche
     """p1 ran short turning guaranteed and asked for its growth and the 6 pages g lent, 12 pages of a pool of 11. It
     moved itself to the host and never fit again."""
     kv = _manager(max_num_pages=12)
-    kv.local_loops = {"decode"}
+    kv.admission.local_loops = {"decode"}
     kv._cpu_pool = host._HostPool(1)
     _running(kv, "g", 1, arrival=0, guaranteed=True, decodes=6 * PAGE_SIZE)
     _running(kv, "p1", 1, arrival=1, rebuildable=False, decodes=3 * PAGE_SIZE)
     _running(kv, "p2", 1, arrival=2, rebuildable=False, decodes=3 * PAGE_SIZE)
     asks = []
-    wait = kv._wait
+    wait = kv.admission._wait
 
     def waits(rid, pages):
         wait(rid, pages)
-        asks.append((rid, kv._allotments[rid].asks_again, kv._footprint(rid)))
-    kv._wait = waits
+        asks.append((rid, kv.admission._admitted[rid].asks_again, kv.admission.footprint(rid)))
+    kv.admission._wait = waits
 
     _drive(kv, {"g": _Row(1, 6, PAGE_SIZE), "p1": _Row(1, 3, PAGE_SIZE), "p2": _Row(1, 3, PAGE_SIZE)}, batched=batched)
 
@@ -239,9 +242,10 @@ def test_a_follower_replays_the_guarantee_preempt_makes():
     for kind, rid, count, victims in moves:
         follower.replay(kind, rid, count, victims)
 
-    assert "p" in follower._guaranteed
-    assert follower._allotments["p"] == leader._allotments["p"]
-    counts = [(kv._unused, kv._borrowable, kv._asks, kv._guaranteed) for kv in (leader, follower)]
+    assert "p" in follower.pool.guaranteed
+    assert follower.pool.allotments["p"] == leader.pool.allotments["p"]
+    assert follower.admission._admitted["p"] == leader.admission._admitted["p"]
+    counts = [(kv.pool.unused, kv.pool.borrowable, kv.admission.asks, kv.pool.guaranteed) for kv in (leader, follower)]
     assert counts[0] == counts[1]
     assert all(_admit(kv, dict.fromkeys(["g", "q", "p"], PAGE_SIZE)).ok for kv in (leader, follower)), (
         "p ran short again once guaranteed"
@@ -251,13 +255,16 @@ def test_a_follower_replays_the_guarantee_preempt_makes():
 def _state(kv) -> tuple:
     """Every count a rank's next admit, preempt or replay reads, raw. A stalled request counts only while it asks
     again: rank 0 alone sets aside a request its moves made room for."""
+    admission = kv.admission
     return (
-        {rid: replace(allotment) for rid, allotment in kv._allotments.items()},
-        kv._unused, kv._borrowable, kv._room(), kv._kept, dict(kv._asks), kv._stalled & kv._asks.keys(),
-        set(kv._guaranteed), set(kv._hosted), dict(kv._cpu_pool.reserved),
-        {rid: (earmark.pages, set(earmark.victims), earmark.granted) for rid, earmark in kv._earmarks.items()},
-        {rid for rid, earmark in kv._victims.items() if earmark is not None}, set(kv._dropped),
-        {rid: kv._held(rid) for rid in kv._streams}, kv._arena.free_pages(),
+        {rid: replace(allotment) for rid, allotment in kv.pool.allotments.items()},
+        {rid: replace(admitted) for rid, admitted in admission._admitted.items()},
+        kv.pool.unused, kv.pool.borrowable, kv.pool.room(), admission._kept, dict(admission.asks),
+        admission._stalled & admission.asks.keys(),
+        set(kv.pool.guaranteed), set(admission._hosted), dict(kv._cpu_pool.reserved),
+        {rid: (earmark.pages, set(earmark.victims), earmark.granted) for rid, earmark in admission._earmarks.items()},
+        {rid for rid, earmark in admission._victims.items() if earmark is not None}, set(kv._dropped),
+        {rid: kv.pool.held(rid) for rid in kv._streams}, kv._arena.free_pages(),
     )
 
 
@@ -279,16 +286,18 @@ def test_a_flip_after_a_teardown_journals_only_the_guarantee():
     outcomes = [_admit(kv, rows) for kv in (leader, follower)]
     assert not outcomes[0].ok and not outcomes[1].ok
     reason = outcomes[0].reason
-    assert reason.request_id == "p" and leader._ran_short["p"].flip
+    assert reason.request_id == "p" and leader.admission._ran_short["p"].flip
     for kv in (leader, follower):
         _remove(kv, "x")
-    assert leader._room_for("p") > max(0, leader._ran_short["p"].room), "no room for preempt to claim"
+    assert leader.admission.room_for("p") > max(0, leader.admission._ran_short["p"].room), (
+        "no room for preempt to claim"
+    )
 
     assert _preempt(leader, "p", reason.pages_short, lambda rid: False) == Victims([], [], [])
     for kind, rid, count, victims in moves:
         follower.replay(kind, rid, count, victims)
 
-    assert "p" in leader._guaranteed
+    assert "p" in leader.pool.guaranteed
     assert _state(follower) == _state(leader)
     assert all(_admit(kv, rows).ok for kv in (leader, follower)), "p ran short again once guaranteed"
     assert [kind for kind, *_ in moves] == [MoveKind.GUARANTEE], f"rank 0 journaled a claim it then overwrote: {moves}"
@@ -304,13 +313,12 @@ def test_a_follower_stops_on_a_guarantee_for_a_request_it_already_guarantees(all
         _running(kv, "g", 1, arrival=0, guaranteed=True, decodes=3 * PAGE_SIZE)
     else:
         _request(kv, "g", 1, 0, guaranteed=True, decodes=3 * PAGE_SIZE)
-        assert kv.ask("g", NODE, WALK) is not None and "g" in kv._guaranteed
-    allotment = kv._allotments.get("g")
-    before = (allotment and replace(allotment), dict(kv._asks), kv._unused, kv._borrowable)
+        assert kv.ask("g", NODE, WALK) is not None and "g" in kv.pool.guaranteed
+    before = _state(kv)
 
     with pytest.raises(RuntimeError, match="already guarantees"):
-        kv.replay(MoveKind.GUARANTEE, "g", kv._footprint("g"), [])
-    assert (allotment and replace(allotment), dict(kv._asks), kv._unused, kv._borrowable) == before
+        kv.replay(MoveKind.GUARANTEE, "g", kv.admission.footprint("g"), [])
+    assert _state(kv) == before
 
 
 class _Refuses(StubResource):
@@ -340,18 +348,20 @@ def test_a_reservation_given_back_after_a_wait_for_no_page_keeps_the_allotment()
     _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "zz": refuses}, node_resources={NODE: ["kv", "zz"]}))
     _running(kv, "g", 1, arrival=0, guaranteed=True, decodes=6 * PAGE_SIZE)
     _running(kv, "p", 1, arrival=1, rebuildable=False, decodes=4 * PAGE_SIZE)
-    allotment = kv._allotments["p"]
-    before = (allotment.pages, allotment.remaining, kv._unused, kv._borrowable)
+    allotment = kv.pool.allotments["p"]
+    before = (allotment.pages, allotment.remaining, kv.pool.unused, kv.pool.borrowable)
     with kv._lock:
-        kv._wait("p", 0)
+        kv.admission._wait("p", 0)
     refuses.refuse.add("p")
     _runner(kv).readmit("p", NODE)
 
     assert not _ready(kv, "p")
-    assert kv._allotments.get("p") is allotment, "giving back a reservation of no page gave back p's whole allotment"
-    assert kv._asks["p"] == 0 and "p" in kv._stalled, "p no longer waits for the room borrowers took"
+    assert kv.pool.allotments.get("p") is allotment, (
+        "giving back a reservation of no page gave back p's whole allotment"
+    )
+    assert kv.admission.asks["p"] == 0 and "p" in kv.admission._stalled, "p no longer waits for the room borrowers took"
     assert _ready(kv, "p")
-    assert (allotment.pages, allotment.remaining, kv._unused, kv._borrowable) == before
+    assert (allotment.pages, allotment.remaining, kv.pool.unused, kv.pool.borrowable) == before
 
 
 @pytest.mark.parametrize("drop", [False, True], ids=["alone", "a drop between"])
@@ -395,13 +405,14 @@ def test_a_follower_replays_a_wait_for_no_page_and_the_reservation_given_back(mo
     replay()
     for rid, pages in rows.items():
         assert _step(leader, rid, pages * PAGE_SIZE).ok and _step(follower, rid, pages * PAGE_SIZE).ok
-    room = leader._room_for("p")
-    assert room > 0 and leader._borrowable, "nothing for p to claim, or nothing lent"
+    room = leader.admission.room_for("p")
+    assert room > 0 and leader.pool.borrowable, "nothing for p to claim, or nothing lent"
 
     # a step of p's own in flight on another node keeps it off the host
     leader._streams["p"]["main"].step_in_flight = not to_host
-    leader._ran_short["p"] = ShortGrant(room - 1, room, flip=True)
-    victims = leader.preempt("p", 1, lead._runner.newer_than("p"), lead._runner.older_than("p"), lambda rid: False)
+    leader.admission._ran_short["p"] = ShortGrant(room - 1, room, flip=True)
+    newer, older = lead._runner.newer_than("p"), lead._runner.older_than("p")
+    victims = leader.admission.preempt("p", 1, newer, older, lambda rid: False)
     leader._streams["p"]["main"].step_in_flight = False
     refuses.refuse.add("p")
     if to_host:
@@ -413,10 +424,10 @@ def test_a_follower_replays_a_wait_for_no_page_and_the_reservation_given_back(mo
     moves = replay()
     assert moves[:2] == [(MoveKind.ALLOT, "p", room), (MoveKind.WAIT, "p", 0)]
     # the move to the host gives back the allotment p waited holding, and p asks to return
-    assert ((MoveKind.OFFLOAD, "p", 0) in moves) == to_host and ("p" in leader._allotments) != to_host
+    assert ((MoveKind.OFFLOAD, "p", 0) in moves) == to_host and ("p" in leader.pool.allotments) != to_host
 
     if drop:
-        victims = leader.preempt("r", 1, lead._runner.newer_than("r"), lead._runner.older_than("r"),
+        victims = leader.admission.preempt("r", 1, lead._runner.newer_than("r"), lead._runner.older_than("r"),
                                  lambda rid: rid == "v")
         assert victims.to_drop == ["v"]
         # v's return waits on the other resource, or it borrows the room p waits for
@@ -424,14 +435,14 @@ def test_a_follower_replays_a_wait_for_no_page_and_the_reservation_given_back(mo
         lead.drop_request(NODE, "v", leader._laid_out_tokens("v"))
         assert {(kind, rid) for kind, rid, _ in replay()} >= {(MoveKind.EARMARK, "r"), (MoveKind.DROP, "v")}
 
-    held = None if to_host else replace(leader._allotments["p"])
+    held = None if to_host else replace(leader.pool.allotments["p"])
     assert not ready("p")
     moves = replay()
     if not to_host:
-        allotment = leader._allotments.get("p")
+        allotment = leader.pool.allotments.get("p")
         assert moves[:2] == [(MoveKind.RESERVE, "p", 0), (MoveKind.UNRESERVE, "p", 0)]
         assert allotment is not None, "giving back a reservation of no page gave back p's allotment"
-        assert (allotment.pages, allotment.remaining, leader._asks["p"]) == (held.pages, held.remaining, 0)
+        assert (allotment.pages, allotment.remaining, leader.admission.asks["p"]) == (held.pages, held.remaining, 0)
 
     assert ready("p")
     replay()
@@ -457,7 +468,7 @@ _TABLE = [
 @pytest.mark.parametrize("pool,host_pages,rows", _TABLE)
 def test_requests_arriving_over_passes_all_finish(pool, host_pages, rows, batched):
     kv = _manager(max_num_pages=pool + 1)
-    kv.local_loops = {"decode"}
+    kv.admission.local_loops = {"decode"}
     kv._cpu_pool = host._HostPool(host_pages)
 
     _drive(kv, {}, [(at, rid, prompt, decodes, g, rb) for rid, prompt, decodes, g, rb, at in rows], batched)
@@ -482,28 +493,28 @@ _PASSER_ARRIVALS = [
 ])
 def test_a_returning_passer_and_the_younger_keeper_both_finish(pool, host_pages, decode, batched):
     kv = _manager(max_num_pages=pool + 1)
-    kv.local_loops = {"decode"}
+    kv.admission.local_loops = {"decode"}
     kv._cpu_pool = None if host_pages is None else host._HostPool(host_pages)
     debits = set()
 
     def observe(n, rows, ready):
         if "r2" in ready and "g6" in ready:
-            allotment = kv._allotments["r2"]
-            if allotment.was_passer and allotment.kept:
+            admitted = kv.admission._admitted
+            if admitted["r2"].was_passer and admitted["r2"].kept:
                 # Both reservations landed in the same sweep. g6 took the rest of the kept pages.
-                debits.add((allotment.kept, kv._allotments["g6"].kept))
+                debits.add((admitted["r2"].kept, admitted["g6"].kept))
 
     _drive(kv, {}, _PASSER_ARRIVALS, batched, decode=decode, on_ready=observe)
 
     assert debits == ({(3, 4)} if pool == 14 else {(2, 4)})
-    assert kv._room() == pool and not kv._allotments and not kv._asks
+    assert kv.pool.room() == pool and not kv.pool.allotments and not kv.admission.asks
     kv.assert_pages_conserved()
 
 
 @pytest.mark.parametrize("batched", [False, True])
 def test_g6_finishes_while_younger_rebuildable_passers_keep_arriving(batched):
     kv = _manager(max_num_pages=15)
-    kv.local_loops = {"decode"}
+    kv.admission.local_loops = {"decode"}
     kv._cpu_pool = host._HostPool(1)
     arrivals = _PASSER_ARRIVALS + [(n, f"y{n}", 1, 1, False, True) for n in range(3, 101)]
     passed = set()
@@ -511,8 +522,8 @@ def test_g6_finishes_while_younger_rebuildable_passers_keep_arriving(batched):
 
     def observe(n, rows, ready):
         nonlocal finished
-        if "g6" in kv._asks:
-            passed.update(rid for rid in ready if rid.startswith("y") and kv._allotments[rid].passed)
+        if "g6" in kv.admission.asks:
+            passed.update(rid for rid in ready if rid.startswith("y") and kv.admission._admitted[rid].passed)
         if n > 2 and "g6" not in rows and finished is None:
             finished = n - 1
 
@@ -534,7 +545,7 @@ def test_g6_finishes_while_younger_rebuildable_passers_keep_arriving(batched):
 def test_a_borrower_refused_its_drops_holding_lent_pages(batched):
     """b1 holds 4 lent pages when it loses its drops, with no host."""
     kv = _manager(max_num_pages=26)
-    kv.local_loops = {"decode"}
+    kv.admission.local_loops = {"decode"}
     kv._cpu_pool = host._HostPool(0)
     rows = [(0, "b1", 3, 5, False, True), (0, "g3", 3, 6, False, False), (0, "g5", 3, 7, False, False),
             (5, "r0", 1, 2, False, True)]

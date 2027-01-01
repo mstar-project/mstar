@@ -1370,9 +1370,9 @@ def _pool_rank(
         name="kv", joint_comm_group=SimpleNamespace(rank=rank, world_size=2), transfer_engine_info=None,
         device=torch.device("cpu"), dtype=torch.float32,
     )
-    kv.local_loops = {"decode"}
+    kv.admission.local_loops = {"decode"}
     if not growth_room:
-        kv._growth_room = lambda: 0
+        kv.admission._growth_room = lambda: 0
     engine = Engine.__new__(Engine)
     engine._resources, engine._resource_nodes = {"kv": kv}, {"kv": frozenset({NODE})}
     engine._submodules = {NODE: SimpleNamespace(resources={"kv": kv}, resident=None, submodule=SimpleNamespace(
@@ -1406,15 +1406,15 @@ def _ingest(kvs, rid: str, pages: int, arrival: int, rebuildable: bool = True, g
 def _counts(kv) -> tuple:
     """What the next admit reads, and the order the next grant takes free pages in."""
     return (
-        kv._unused,
+        kv.pool.unused,
         {
-            rid: (a.pages, a.remaining, a.asks_again, a.grown, a.grown_from, a.taken_back)
-            for rid, a in kv._allotments.items()
+            rid: (a.pages, a.remaining, a.grown_from, a.taken_back) for rid, a in kv.pool.allotments.items()
         },
+        {rid: (a.asks_again, a.grown) for rid, a in kv.admission._admitted.items()},
         # a request the moves set aside waits holding only on rank 0, which alone moves it
-        sorted(kv._stalled & kv._asks.keys()),
-        {rid: (e.pages, sorted(e.victims), e.granted) for rid, e in kv._earmarks.items()},
-        sorted(rid for rid, earmark in kv._victims.items() if earmark is not None), sorted(kv._dropped),
+        sorted(kv.admission._stalled & kv.admission.asks.keys()),
+        {rid: (e.pages, sorted(e.victims), e.granted) for rid, e in kv.admission._earmarks.items()},
+        sorted(rid for rid, earmark in kv.admission._victims.items() if earmark is not None), sorted(kv._dropped),
         kv._arena.free_pages(),
     )
 
@@ -1422,7 +1422,7 @@ def _counts(kv) -> tuple:
 def _preempt(kv, rid: str, droppable: bool):
     """Rank 0's choice of victims for ``rid``'s shortage of one page, newest first."""
     runner = _ENGINES[id(kv)]._runner
-    return kv.preempt(rid, 1, runner.newer_than(rid), runner.older_than(rid), lambda other: droppable)
+    return kv.admission.preempt(rid, 1, runner.newer_than(rid), runner.older_than(rid), lambda other: droppable)
 
 
 def _waits(kv, rid: str) -> None:
@@ -1615,7 +1615,7 @@ def test_a_follower_replays_the_oldest_passers_return_through_rollback_and_prepl
     for arrival, (rid, pages) in enumerate([("fill", 3), ("head", 8), ("p", 3), ("q", 5), ("keeper", 8)]):
         _ingest(pools, rid, pages, arrival)
     assert _admits(leader, "fill") and not _admits(leader, "head") and _admits(leader, "p")
-    assert leader._allotments["p"].passed
+    assert leader.admission._admitted["p"].passed
     replay()
     for kv in pools:
         assert _step(kv, "p", 3 * PAGE_SIZE).ok
@@ -1626,9 +1626,9 @@ def test_a_follower_replays_the_oldest_passers_return_through_rollback_and_prepl
     replay()
     for engine in (lead, follow):
         engine.remove_request("fill")
-    assert (leader._room(), leader._kept, leader._keeper) == (10, 7, "keeper")
+    assert (leader.pool.room(), leader.admission._kept, leader.admission._keeper) == (10, 7, "keeper")
     assert _returns(leader, "p")
-    assert (leader._allotments["p"].kept, leader._kept) == (2, 5)
+    assert (leader.admission._admitted["p"].kept, leader.admission._kept) == (2, 5)
     assert replay() == [(MoveKind.RESERVE, "p", 5)]
 
     # q asks ahead of the keeper and fills the other five pages. Its next token runs short after p's grant.
@@ -1686,7 +1686,7 @@ def test_a_follower_settles_a_passer_dropped_for_an_older_request_into_rank_0s_c
     lead.drop_request(NODE, "p", PAGE_SIZE)
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     assert _counts(leader) == _counts(follower), "a rank settled the drop of the request that passed another way"
-    assert leader._kept == 4, "rank 0 left a passer the pages p freed past r's shortage"
+    assert leader.admission._kept == 4, "rank 0 left a passer the pages p freed past r's shortage"
     assert not _returns(leader, "p"), "p, which passed the head, returned into the pages kept for it"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     assert _counts(leader) == _counts(follower), "p's return took the kept pages into its allotment on one rank"
@@ -1742,7 +1742,7 @@ def test_a_drop_whose_victim_is_in_a_step_here_waits_and_nothing_behind_it_jumps
 
     assert not follow.apply_resident_delta(delta, _rebuilds_none)
     assert delta.kinds == [MoveKind.DROP, MoveKind.RESERVE], "the drop or the return behind it moved early"
-    assert "v" not in follower._dropped and "v" in follower._allotments
+    assert "v" not in follower._dropped and "v" in follower.pool.allotments
 
     follower.rollback_admit(step, ctx)
     assert follow.apply_resident_delta(delta, _rebuilds_none)
@@ -1773,14 +1773,16 @@ def test_a_follower_moves_rank_0s_victim_to_the_host_and_takes_it_back_as_rank_0
         assert not follow.apply_resident_delta(delta, _rebuilds_none), (
             "the follower moved a victim its step holds"
         )
-        assert "v" in follower._allotments, "a refused move gave up the victim's allotment"
+        assert "v" in follower.pool.allotments, "a refused move gave up the victim's allotment"
         follower._streams["v"]["main"].step_in_flight = False
 
     assert follow.apply_resident_delta(delta, _rebuilds_none)
     assert follower.residency("v") is Residency.ON_HOST and _counts(leader) == _counts(follower), (
         "the follower's move left other counts"
     )
-    assert follower._asks == leader._asks and list(leader._asks) == ["v"], "the follower asked for the victim elsewhere"
+    assert follower.admission.asks == leader.admission.asks and list(leader.admission.asks) == ["v"], (
+        "the follower asked for the victim elsewhere"
+    )
     for kv, engine in ((leader, lead), (follower, follow)):
         assert _step(kv, "r", 1).ok
         engine.remove_request("r")
@@ -1836,14 +1838,18 @@ def test_only_rank_0_moves_requests_for_the_ones_that_wait(monkeypatch):
 
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
-    assert follower._stalled == leader._stalled == {"v"}, "the follower holds other requests waiting with allotments"
-    assert leader.any_stalled() and not follower.any_stalled(), "a follower would walk the refusals for make_room"
+    assert follower.admission._stalled == leader.admission._stalled == {"v"}, (
+        "the follower holds other requests waiting with allotments"
+    )
+    assert leader.admission.any_stalled() and not follower.admission.any_stalled(), (
+        "a follower would walk the refusals for make_room"
+    )
     _ingest((leader, follower), "o", 2, arrival=2)
     assert not _admits(leader, "o")
     (refusal,) = lead._runner.refusals()
     newer, older = lead._runner.newer_than("o"), lead._runner.older_than("o")
-    assert follower.make_room(refusal.mark, newer, older, bool) is None, "a follower chose v to move for o"
-    assert leader.make_room(refusal.mark, newer, older, bool).to_drop == ["v"]
+    assert follower.admission.make_room(refusal.mark, newer, older, bool) is None, "a follower chose v to move for o"
+    assert leader.admission.make_room(refusal.mark, newer, older, bool).to_drop == ["v"]
 
 
 def test_a_follower_takes_the_host_room_rank_0_set_aside_and_so_each_requests_class(monkeypatch):
@@ -1857,12 +1863,12 @@ def test_a_follower_takes_the_host_room_rank_0_set_aside_and_so_each_requests_cl
     _ingest((leader, follower), "b", 1, arrival=1, rebuildable=False)
     _ingest((leader, follower), "x", 1, arrival=2, rebuildable=False)
     assert _admits(leader, "b") and _admits(leader, "x")
-    assert "x" in leader._guaranteed and leader._cpu_pool.reserved == {"b": 1}, "the host had room for both"
+    assert "x" in leader.pool.guaranteed and leader._cpu_pool.reserved == {"b": 1}, "the host had room for both"
 
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
     assert follower._cpu_pool.reserved == leader._cpu_pool.reserved, "the follower set other host room aside"
-    assert follower._guaranteed == leader._guaranteed, "a request rank 0 never preempts is preemptible here"
+    assert follower.pool.guaranteed == leader.pool.guaranteed, "a request rank 0 never preempts is preemptible here"
     assert _counts(follower) == _counts(leader), "x's allotment here isn't the footprint rank 0 allotted it"
 
 
@@ -1880,9 +1886,9 @@ def test_a_follower_holds_the_class_and_allotment_rank_0_gave_a_request_as_its_s
     for tokens in (2 * PAGE_SIZE, 1):
         assert _step(leader, "r", tokens).ok and _step(follower, "r", tokens).ok
 
-    assert "r" in leader._guaranteed and "r" not in leader._cpu_pool.reserved
+    assert "r" in leader.pool.guaranteed and "r" not in leader._cpu_pool.reserved
     assert not lead.take_resident_delta(), "rank 0 journaled a move from inside the admit"
-    assert follower._guaranteed == leader._guaranteed, "r is preemptible here and never preempted on rank 0"
+    assert follower.pool.guaranteed == leader.pool.guaranteed, "r is preemptible here and never preempted on rank 0"
     assert follower._cpu_pool.reserved == leader._cpu_pool.reserved, "the follower keeps host room r no longer needs"
     assert _counts(follower) == _counts(leader), "r grows into pages here that rank 0 never allotted it"
 
@@ -1934,7 +1940,7 @@ def test_a_flip_to_guaranteed_is_counted_and_logged_on_rank_0_alone(monkeypatch,
         assert _admits(leader, "b") and _admits(leader, "x")
         assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
-    assert "x" in follower._guaranteed and (leader._cpu_pool.guaranteed, follower._cpu_pool.guaranteed) == (1, 0)
+    assert "x" in follower.pool.guaranteed and (leader._cpu_pool.guaranteed, follower._cpu_pool.guaranteed) == (1, 0)
     assert caplog.text.count("no room to set aside for x's move") == 1, "every rank logged rank 0's flip"
 
 
@@ -1952,7 +1958,8 @@ def test_a_follower_allots_the_room_rank_0_counted_for_a_short_grant(monkeypatch
     outcome = _step(leader, "r", 3 * PAGE_SIZE)
     assert not outcome.ok and not _step(follower, "r", 3 * PAGE_SIZE).ok
     runner = _ENGINES[id(leader)]._runner
-    victims = leader.preempt("r", outcome.reason.pages_short, runner.newer_than("r"), runner.older_than("r"), bool)
+    newer, older = runner.newer_than("r"), runner.older_than("r")
+    victims = leader.admission.preempt("r", outcome.reason.pages_short, newer, older, bool)
     assert victims.to_drop == ["v"]
     lead.drop_request(NODE, "v", 5 * PAGE_SIZE)
 
@@ -1974,7 +1981,8 @@ def test_a_follower_holds_back_what_rank_0_took_back_from_an_older_borrower(monk
     outcome = _step(leader, "g", 4 * PAGE_SIZE)
     assert not outcome.ok and not _step(follower, "g", 4 * PAGE_SIZE).ok
     runner = _ENGINES[id(leader)]._runner
-    victims = leader.preempt("g", outcome.reason.pages_short, runner.newer_than("g"), runner.older_than("g"), bool)
+    newer, older = runner.newer_than("g"), runner.older_than("g")
+    victims = leader.admission.preempt("g", outcome.reason.pages_short, newer, older, bool)
     assert victims.to_drop == ["o"]
     lead.drop_request(NODE, "o", 6 * PAGE_SIZE)
 
@@ -1999,7 +2007,8 @@ def test_a_borrower_rank_0_lets_grow_after_it_throws_a_pre_plan_away_grows_on_ev
     outcome = _step(leader, "g", 4 * PAGE_SIZE)
     assert not outcome.ok and not _step(follower, "g", 4 * PAGE_SIZE).ok
     runner = _ENGINES[id(leader)]._runner
-    victims = leader.preempt("g", outcome.reason.pages_short, runner.newer_than("g"), runner.older_than("g"), bool)
+    newer, older = runner.newer_than("g"), runner.older_than("g")
+    victims = leader.admission.preempt("g", outcome.reason.pages_short, newer, older, bool)
     assert victims.takes_back
     lead.drop_request(NODE, "o", 6 * PAGE_SIZE)
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
@@ -2060,7 +2069,7 @@ def _make_room(kv, droppable: bool = False):
     droppable only if ``droppable``."""
     runner = _ENGINES[id(kv)]._runner
     for refusal in runner.refusals():
-        victims = kv.make_room(
+        victims = kv.admission.make_room(
             refusal.mark, runner.newer_than(refusal.rid), runner.older_than(refusal.rid), lambda other: droppable,
         )
         if victims is not None:
@@ -2093,8 +2102,8 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
 
     assert _make_room(leader).to_host == ["v"]
     lead.offload_request(NODE, "v")
-    assert "o" in leader._allotments, "v's move didn't make room for o"
-    assert ("o" in leader._guaranteed) is not rebuildable, "the host had room for o's prompt"
+    assert "o" in leader.pool.allotments, "v's move didn't make room for o"
+    assert ("o" in leader.pool.guaranteed) is not rebuildable, "the host had room for o's prompt"
     delta = lead.take_resident_delta()
     admit = [MoveKind.RESERVE] if rebuildable else [MoveKind.GUARANTEE, MoveKind.RESERVE]
     assert delta.kinds == [MoveKind.WAIT, MoveKind.RESERVE, MoveKind.OFFLOAD, MoveKind.OFFLOAD, *admit], (
@@ -2103,7 +2112,7 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
     assert follow.apply_resident_delta(delta, _rebuilds_none)
 
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 admitted it with"
-    assert follower._guaranteed == leader._guaranteed, "o is preemptible here and never preempted on rank 0"
+    assert follower.pool.guaranteed == leader.pool.guaranteed, "o is preemptible here and never preempted on rank 0"
     assert follower._cpu_pool.reserved == leader._cpu_pool.reserved, "the follower set other host room aside"
 
 
@@ -2150,7 +2159,7 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
 
     assert _make_room(leader).to_host == ["v"]
     lead.offload_request(NODE, "v")
-    assert "o" in leader._allotments, "v's move didn't make room for o"
+    assert "o" in leader.pool.allotments, "v's move didn't make room for o"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     follower.commit(step, ctx)
 
@@ -2250,7 +2259,7 @@ def test_a_follower_grows_a_request_waiting_for_its_shortage_once_as_rank_0s_mov
 
     assert _make_room(leader).to_host == ["v"]
     lead.offload_request(NODE, "v")
-    assert "o" not in leader._asks, "v's move didn't cover o's page"
+    assert "o" not in leader.admission.asks, "v's move didn't cover o's page"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 grew it to"
@@ -2291,14 +2300,14 @@ def test_a_waiting_request_admitted_before_its_last_victim_lands_takes_no_more_r
     past its 3 pages, on every rank."""
     (leader, lead), (follower, follow) = _v1_hosted_and_v2_dropped_for_o(monkeypatch, rebuildable=True)
     lead.offload_request(NODE, "v1")
-    assert "o" in leader._allotments, "v1's move didn't admit o"
+    assert "o" in leader.pool.allotments, "v1's move didn't admit o"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 admitted it with"
 
     lead.drop_request(NODE, "v2", 2 * PAGE_SIZE)
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
-    assert leader._allotments["o"].pages == 3, "v2's drop grew the allotment of a request v1's move admitted"
+    assert leader.pool.allotments["o"].pages == 3, "v2's drop grew the allotment of a request v1's move admitted"
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 left it with"
 
 
@@ -2310,16 +2319,16 @@ def test_a_waiting_request_that_turns_guaranteed_as_one_victim_lands_takes_its_f
     every rank admitted o, guaranteed, with 3 pages."""
     (leader, lead), (follower, follow) = _v1_hosted_and_v2_dropped_for_o(monkeypatch, rebuildable=False)
     lead.offload_request(NODE, "v1")
-    assert "o" in leader._guaranteed and leader._allotments["o"].pages == 7
+    assert "o" in leader.pool.guaranteed and leader.pool.allotments["o"].pages == 7
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
-    assert follower._guaranteed == leader._guaranteed, "o is preemptible here and guaranteed on rank 0"
+    assert follower.pool.guaranteed == leader.pool.guaranteed, "o is preemptible here and guaranteed on rank 0"
     assert _counts(follower) == _counts(leader), "o's earmark here waits for other than its footprint"
 
     lead.drop_request(NODE, "v2", 2 * PAGE_SIZE)
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
     for kv in (leader, follower):
-        assert kv._allotments["o"].pages == 7, "o was admitted guaranteed with other than its footprint"
+        assert kv.pool.allotments["o"].pages == 7, "o was admitted guaranteed with other than its footprint"
     assert _counts(follower) == _counts(leader), "the follower holds other room for o than rank 0"
 
 
@@ -2392,7 +2401,9 @@ def test_a_follower_admits_a_request_rank_0s_rebuild_pool_couldnt_hold_in_rank_0
     assert _admits(leader, "x")
     assert follow.apply_resident_delta(lead.take_resident_delta(), _Forgets(["kv"]))
 
-    assert follower._guaranteed == leader._guaranteed == {"x"}, "x is preemptible here and never preempted on rank 0"
+    assert follower.pool.guaranteed == leader.pool.guaranteed == {"x"}, (
+        "x is preemptible here and never preempted on rank 0"
+    )
     assert _counts(follower) == _counts(leader)
 
 

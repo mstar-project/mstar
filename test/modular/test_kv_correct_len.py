@@ -165,13 +165,13 @@ def test_a_reserved_rewind_over_a_lent_sealed_page_keeps_the_counts():
     mgr.ingest_request("r", KVReqConfig(kv_layout=_layout(12)))
     runner = StepRunner({"kv": mgr}, node_resources={NODE: ["kv"]})
     runner.admit_waiting(lambda rid, node: None)
-    assert runner.admit_retrieve("r", NODE, WALK, None).ready and "r" in mgr._allotments
+    assert runner.admit_retrieve("r", NODE, WALK, None).ready and "r" in mgr.pool.allotments
     _step(mgr, 12)  # three full pages
     pages = list(_stream(mgr).page_indices)
     mgr._arena.retain(pages[1:2])  # a second owner reads page 1
     mgr._arena.seal(pages[1:2])
     _stream(mgr).lent.add(pages[1])
-    mgr._recount("r")
+    mgr.pool.recount("r")
     mgr._arena.release(pages[1:2])  # the second owner leaves; "r" still lends the page
 
     mgr.correct_len("r", "main", -8)  # back to 4, the end of page 0

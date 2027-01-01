@@ -75,7 +75,7 @@ def test_no_page_is_left_for_a_request_that_holds_all_it_can_take(decodes):
     kv = _pool()
     _running(kv, "r", 3, arrival=0, decodes=decodes)
     assert not decodes or _step(kv, "r", decodes).ok
-    _request(kv, "p", kv._room(), arrival=1, decodes=0)
+    _request(kv, "p", kv.pool.room(), arrival=1, decodes=0)
 
     assert _ready(kv, "p"), "p waits for a page r can't take"
 
@@ -86,14 +86,14 @@ def test_a_passer_back_from_a_drop_is_left_a_page():
     _running(kv, "x", 4, arrival=0)
     _request(kv, "h", 8, arrival=1)
     _request(kv, "p", 1, arrival=2)
-    assert not _ready(kv, "h") and _ready(kv, "p") and kv._allotments["p"].next_pages == 0
+    assert not _ready(kv, "h") and _ready(kv, "p") and kv.pool.allotments["p"].next_pages == 0
     assert _step(kv, "p", PAGE_SIZE).ok
 
     _drop(kv, "p")
     _remove(kv, "h")
     assert _admitted(kv, "p")
 
-    assert kv._allotments["p"].next_pages == 1
+    assert kv.pool.allotments["p"].next_pages == 1
 
 
 def test_a_guaranteed_request_leaves_no_page_since_it_can_take_back_what_it_needs():
@@ -109,10 +109,10 @@ def test_a_request_that_turns_guaranteed_is_left_no_page():
     kv = _pool()
     kv._cpu_pool = host._HostPool(1)
     _running(kv, "r", 1, arrival=0, rebuildable=False)
-    assert kv._allotments["r"].next_pages == 1
+    assert kv.pool.allotments["r"].next_pages == 1
 
-    assert _step(kv, "r", 1).ok and "r" in kv._guaranteed, "the host had room for r's second page"
-    assert kv._allotments["r"].next_pages == 0
+    assert _step(kv, "r", 1).ok and "r" in kv.pool.guaranteed, "the host had room for r's second page"
+    assert kv.pool.allotments["r"].next_pages == 0
 
 
 @pytest.mark.parametrize("pool, growth, labels, pages", [
@@ -122,7 +122,7 @@ def test_a_request_that_turns_guaranteed_is_left_no_page():
 ], ids=["a reply under two prompts", "a frame of three pages", "a layer group with a window"])
 def test_a_request_is_left_every_page_its_next_iteration_can_take(pool, growth, labels, pages):
     kv = pool()
-    kv.local_loops = {"decode"}
+    kv.admission.local_loops = {"decode"}
     layout = StreamLayout(spans=(PrefixSpan(PAGE_SIZE, PAGE_SIZE, WALK),), growth=(("decode", growth),))
     _runner(kv).ingest_request("r", {"kv": KVReqConfig(
         kv_layout=dict.fromkeys(labels, layout), loop_caps={"decode": 4 * PAGE_SIZE},
@@ -130,7 +130,7 @@ def test_a_request_is_left_every_page_its_next_iteration_can_take(pool, growth, 
     )}, 0)
     assert _ready(kv, "r")
 
-    assert kv._allotments["r"].next_pages == pages
+    assert kv.pool.allotments["r"].next_pages == pages
 
 
 def test_the_oldest_request_leaves_no_page():
@@ -155,7 +155,7 @@ def test_the_oldest_request_leaves_no_page_when_it_returns_from_a_drop():
     _running(kv, "d", 1, arrival=3)
     assert not _admitted(kv, "v")
     _remove(kv, "r")
-    assert kv._room() == kv._dropped["v"].returns and kv._next_pages == 2
+    assert kv.pool.room() == kv._dropped["v"].returns and kv.pool.next_pages == 2
 
     assert _admitted(kv, "v")
 
@@ -182,7 +182,7 @@ def test_a_dropped_request_returns_only_with_the_pages_left_that_others_take_nex
     _drop(kv, "v")
     assert _step(kv, "r", 1).ok
     _remove(kv, "s")
-    assert kv._dropped["v"].returns == kv._room()
+    assert kv._dropped["v"].returns == kv.pool.room()
 
     assert not _admitted(kv, "v"), "v returned into the page r takes next"
     _remove(kv, "r")
@@ -210,13 +210,13 @@ def test_no_page_is_left_for_a_request_whose_reply_ended():
     _running(kv, "r", 5, arrival=0)
     _running(kv, "k", 5, arrival=1)
     _runner(kv).stop_growing(["k"], NODE)
-    assert kv._next_pages == 1, "a page is left for k beside the one for r"
+    assert kv.pool.next_pages == 1, "a page is left for k beside the one for r"
 
     assert _preempt(kv, "r", _short(kv, "r"), droppable=lambda rid: True).to_drop == ["k"]
     _drop(kv, "k")
     _remove(kv, "r")
     assert _admitted(kv, "k")
-    _request(kv, "p", kv._room(), arrival=2)
+    _request(kv, "p", kv.pool.room(), arrival=2)
 
     assert _ready(kv, "p"), "p waits for a page k never takes"
 
