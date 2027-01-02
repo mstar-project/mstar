@@ -325,28 +325,28 @@ class Admission:
         entry = self._waiting[rid]
         if entry.held is not None or self._held_back(rid):
             return None
-        passing = [key for key in entry.asked if self._queues[key][0] != rid]
-        # `Resource.reserve_past` leaves a first request what it needs only at the resource ``blocked`` names for it,
-        # so ``rid`` passes a first request only if it also passes there.
-        if any(key not in self._passes or blocked.get(self._queues[key][0]) not in passing for key in passing):
+        firsts = {key: first for key in entry.asked if (first := self._queues[key][0]) != rid}
+        if any(key not in self._passes or first not in blocked for key, first in firsts.items()):
             return None
-        nodes = self._reserve(rid, published_of, passing)
+        for key, first in firsts.items():
+            if blocked[first] != key:
+                waiting = self._waiting[first]
+                node_name, graph_walk = waiting.asked[key]
+                published = waiting.published.get(node_name)
+                self._resources[key].keep_for(
+                    first, node_name, graph_walk, None if published is None else published.get(key),
+                )
+        nodes = self._reserve(rid, published_of, firsts)
         if nodes is None:
             blocked.update(self._blocked([rid]))
         return nodes
 
     def _blocked(self, rids: Iterable[str]) -> dict[str, str]:
-        """Those of the waiting ``rids`` that can't start now and may be passed, each with the resource that keeps it
-        waiting. That is a resource whose queue a return holds back for it, or one that refused it, as a first request
-        or while it passed, and hasn't grown since."""
-        blocked = {}
-        for rid in rids:
-            entry = self._waiting[rid]
-            if back := self._held_back(rid):
-                blocked[rid] = back[0]
-            elif entry.held is not None and not self._grew(entry.held):
-                blocked[rid] = entry.held.key
-        return blocked
+        """Those of the waiting ``rids`` that can't start now and may be passed, each with the resource that refused it,
+        as a first request or while it passed, and hasn't grown since."""
+        return {
+            rid: held.key for rid in rids if (held := self._waiting[rid].held) is not None and not self._grew(held)
+        }
 
     def _grew(self, held: Held) -> bool:
         return self._resources[held.key].grew_since(held.mark)

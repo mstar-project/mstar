@@ -564,10 +564,8 @@ class Resource(ResidentHooks, ABC):
         self, rid: str, node_name: str, graph_walk: str, published: "PublishedInfo | None",
     ) -> object | None:
         """`reserve` for ``rid`` ahead of an earlier request that can't start: take what ``rid`` asked for, or
-        return a mark. When this resource refused that request and hasn't grown since, it leaves that request what
-        it needs. The runner calls it only while ``rid`` passes at the resource that refused that request, or whose
-        queue the oldest request holds back while it waits to return. The base refuses, so a resource that doesn't
-        override it admits in order."""
+        return a mark. It never takes what this resource sets aside for that request. The base refuses, so a resource
+        that doesn't override it admits in order."""
         return 0
 
     def bind_queue(
@@ -580,6 +578,11 @@ class Resource(ResidentHooks, ABC):
 
     def unreserve(self, rid: str) -> None:
         """Give back what `reserve` took, because another resource ``rid`` asks didn't fit."""
+        return
+
+    def keep_for(self, rid: str, node_name: str, graph_walk: str, published: "PublishedInfo | None") -> None:
+        """Keep what ``rid``, first in the queue, needs here. It waits for another resource, and a request is about to
+        pass it. A resource whose `reserve_past` always leaves the first request that much needs no override."""
         return
 
     def stop_growing(self, rid: str) -> None:

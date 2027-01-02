@@ -118,10 +118,13 @@ class CPUPagePool:
         self.arena.retain(pages)
         return pages
 
+    def can_reserve(self, rid: str, pages: int) -> bool:
+        return pages <= self.arena.num_free + len(self.index.evictable()) - self._set_aside(rid)
+
     def reserve(self, rid: str, pages: int) -> bool:
         """Set ``pages`` aside for ``rid``'s move here, in place of what was set aside for it, or return False when
         the room isn't there. `free_reserved` then evicts for them, which `unreserve` can't undo."""
-        if pages > self.arena.num_free + len(self.index.evictable()) - self._set_aside(rid):
+        if not self.can_reserve(rid, pages):
             return False
         unmoved = self._unmoved_by(rid)
         self.reserved[rid] = pages
