@@ -554,6 +554,8 @@ def _held_elsewhere(kv) -> _Refuses:
     """Another resource of ``kv``'s node refuses h. A request on ``solo`` asks only the KV cache."""
     refuses = _Refuses()
     refuses.hold.add("h")
+    # h is passed only while nothing it waits for has changed
+    refuses.grew_since = lambda mark: not refuses.hold
     _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "zz": refuses}, node_resources={NODE: ["kv", "zz"], "solo": ["kv"]}))
     return refuses
 
@@ -570,6 +572,68 @@ def test_a_guaranteed_request_leaves_the_pages_kept_for_one_another_resource_ref
     assert _runner(kv).admit_retrieve("g", "solo", WALK).queued, "g took pages kept for h"
     refuses.hold.clear()
     assert _ready(kv, "h")
+
+
+@pytest.mark.parametrize("guaranteed", [False, True], ids=["moves would cover it", "no move covers it"])
+def test_a_request_that_would_turn_guaranteed_to_pass_leaves_the_pages_kept_for_an_older_one(guaranteed):
+    """p can move only to the host, which is full, so it has to reserve every page of its footprint, and not only the 2
+    its hit on s's pages leaves. It counted what moving s could free as room, and took the free pages kept for h."""
+    kv = _pool(growth_room=False)
+    kv._cpu_pool = host._HostPool(1)
+    refuses = _held_elsewhere(kv)
+    shared = list(range(3 * PAGE_SIZE))
+    # a guaranteed s reserves a page for its reply too
+    _running(kv, "v", 1 if guaranteed else 2, arrival=0)
+    _running(kv, "s", 3, arrival=1, keyed=shared, guaranteed=guaranteed, decodes=1)
+    _request(kv, "h", 3, arrival=2)
+    _request(kv, "p", 4, arrival=3, keyed=shared + list(range(100, 100 + PAGE_SIZE)), rebuildable=False, decodes=1)
+    assert not _ready(kv, "h")
+
+    assert _runner(kv).admit_retrieve("p", "solo", WALK).queued, "p took pages kept for h"
+
+    assert "p" not in kv.pool.guaranteed, "p turned guaranteed though it isn't its turn yet"
+    refuses.hold.clear()
+    assert _ready(kv, "h")
+
+
+def test_a_request_refused_as_it_turned_guaranteed_to_pass_is_tried_again_once_it_fits_so():
+    """p, which has to turn guaranteed, was refused the pages kept for h. Once h starts in them, what moves could free
+    is room for p. The room p asked in before it turned doesn't change with that, so p waited behind q."""
+    kv = _pool(growth_room=False)
+    kv._cpu_pool = host._HostPool(1)
+    refuses = _held_elsewhere(kv)
+    shared = list(range(3 * PAGE_SIZE))
+    _running(kv, "v", 2, arrival=0)
+    _running(kv, "s", 3, arrival=1, keyed=shared, decodes=1)
+    _request(kv, "h", 3, arrival=2)
+    _request(kv, "q", 8, arrival=3)
+    _request(kv, "p", 4, arrival=4, keyed=shared + list(range(100, 100 + PAGE_SIZE)), rebuildable=False, decodes=1)
+    assert not _ready(kv, "h") and not _ready(kv, "q")
+    assert _runner(kv).admit_retrieve("p", "solo", WALK).queued
+
+    refuses.hold.clear()
+
+    assert _runner(kv).admit_waiting(lambda rid, node: None) == [(NODE, "h")]
+    assert _runner(kv).admit_waiting(lambda rid, node: None) == [("solo", "p")]
+
+
+def test_a_guaranteed_request_leaves_the_pages_kept_for_an_older_one_that_returns():
+    """a waits to return from its drop, and the pages v frees are kept for it. g is first in the queue and counted what
+    moving x could free as room, and took one of them."""
+    kv = _pool(growth_room=False)
+    _running(kv, "x", 4, arrival=0)
+    _running(kv, "a", 4, arrival=1)
+    _running(kv, "v", 2, arrival=2)
+    _drop(kv, "a")
+    assert _step(kv, "x", 3 * PAGE_SIZE).ok
+    assert not _ready(kv, "a")
+    _remove(kv, "v")
+    assert kv.admission._kept == {"a": 2} and kv.pool.room() == 3
+    _request(kv, "g", 1, arrival=3, guaranteed=True, decodes=1)
+
+    assert not _ready(kv, "g"), "g took a page kept for a"
+    _remove(kv, "x")
+    assert _ready(kv, "a") and _ready(kv, "g")
 
 
 def test_the_pages_kept_for_a_request_the_host_has_no_room_for_cover_what_it_grows_into():
