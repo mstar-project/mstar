@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -11,6 +11,10 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
+from mstar.engine.accelerator_graph_config import (
+    AcceleratorGraphConfig,
+    PackedAcceleratorGraphConfig,
+)
 from mstar.engine.state import ArrayStep, Segment, SubmoduleStep, at_last_token
 from mstar.model.submodule_base import (
     ARNodeInputs,
@@ -176,6 +180,17 @@ class TLPLMSubmodule(ARNodeSubmodule):
 
     DEFAULT_MAX_BATCH_SIZE = 128
     DEFAULT_MAX_BATCH_TOKENS = 32768
+    PREFILL_CAPTURE_BATCH_SIZES: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
+    # Fine-grained token buckets up to 12288 tokens so launch-bound steps replay with low
+    # padding overhead, while larger compute-bound batches run eagerly with zero padding.
+    PREFILL_TOKEN_BUCKETS: dict[int, list[int]] = {
+        1: [256, 512, 768, 1024, 1536, 2048, 3072, 4096],
+        2: [512, 1024, 1536, 2048, 3072, 4096],
+        4: [1024, 1536, 2048, 3072, 4096, 6144],
+        8: [2048, 3072, 4096, 6144, 8192],
+        16: [4096, 6144, 8192, 12288],
+        32: [8192, 10240, 12288],
+    }
 
     def __init__(
         self,
@@ -184,17 +199,60 @@ class TLPLMSubmodule(ARNodeSubmodule):
         option_ids: list[int],
         *,
         max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
+        enable_encoder: bool = True,
+        prefill_graphs: bool = True,
+        prefill_capture_batch_sizes: Sequence[int] | None = None,
     ) -> None:
         super().__init__()
         self.model = model
         self.config = config
         self._max_batch_size = int(max_batch_size)
+        self._enable_encoder = bool(enable_encoder)
+        self.prefill_graphs = bool(prefill_graphs)
+        self.prefill_capture_batch_sizes = (
+            list(prefill_capture_batch_sizes)
+            if prefill_capture_batch_sizes is not None
+            else list(self.PREFILL_CAPTURE_BATCH_SIZES)
+        )
         self._option_ids_list = list(option_ids)
         self._option_ids: torch.Tensor = torch.tensor(
             self._option_ids_list, dtype=torch.long, device=model.embed_tokens.weight.device,
         )
         self.kv = None
         self.mamba = None
+
+    def get_accelerator_graph_configs(
+        self, device: torch.device, tp_world_size: int = 1,
+    ) -> list[AcceleratorGraphConfig]:
+        """Capture packed prefill CUDA graphs shared by all LLM walks (``predict_encoded``,
+        ``predict``, and ``prefill_prefix``). ``preprocess`` splices per-row verdicts into a
+        single ``inputs_embeds`` tensor so every walk replays the same fixed-shape graphs."""
+        del tp_world_size
+        if not self.prefill_graphs:
+            return []
+        batch_sizes = [b for b in self.prefill_capture_batch_sizes if b <= self._max_batch_size]
+        if not batch_sizes:
+            return []
+        replay_walks = (
+            [PREDICT_ENCODED, PREDICT, PREFILL_PREFIX]
+            if self._enable_encoder
+            else [PREDICT_ENCODED, PREFILL_PREFIX]
+        )
+        return [
+            PackedAcceleratorGraphConfig(
+                capture_graph_walk=PREDICT_ENCODED,
+                replay_graph_walks=replay_walks,
+                capture_token_lengths=self.PREFILL_TOKEN_BUCKETS,
+                make_node_input=lambda n: ARNodeInputs(
+                    input_ids=torch.zeros(n, dtype=torch.long, device=device),
+                    input_seq_len=n,
+                ),
+                capture_batch_sizes=batch_sizes,
+                compile=True,
+                caps_eager_batch_size=False,
+                input_seq_dims={"inputs_embeds": 0},
+            )
+        ]
 
     def bind_state(self, handles: Mapping[str, Any]) -> None:
         self.kv = handles[KV_CACHE]
@@ -325,32 +383,22 @@ class TLPLMSubmodule(ARNodeSubmodule):
                 dim=0,
             )
 
-        # Mark variable sequence/batch dims dynamic so torch.compile builds one graph
-        # for all batch sizes and token lengths instead of recompiling per batch size.
-        torch._dynamo.maybe_mark_dynamic(ids, 0)
-        torch._dynamo.maybe_mark_dynamic(verdict_embeds, 0)
-        return {
-            "input_ids": ids,
-            "verdict_embeds": verdict_embeds,
-        }
+        # Splice per-row dynamic verdict embeddings outside graph capture so
+        # `forward_batched` takes one `[total_tokens, H]` tensor across all walks.
+        embeds = self.model.embed_with_verdicts(ids, verdict_embeds)
+        torch._dynamo.maybe_mark_dynamic(embeds, 0)
+        return {"inputs_embeds": embeds}
 
     def forward_batched(
         self,
         graph_walk: str,
         engine_inputs: ModelInputsFromEngine,
-        input_ids: torch.Tensor,
-        verdict_embeds: torch.Tensor,
+        inputs_embeds: torch.Tensor,
         **kwargs: Any,
     ) -> BatchedModelOutput:
-        del engine_inputs, kwargs
-        embeds = self.model.embed_with_verdicts(input_ids, verdict_embeds)
-        hidden = self.model(embeds)
+        del graph_walk, engine_inputs, kwargs
+        hidden = self.model(inputs_embeds)
         last_hidden = at_last_token(self.kv, hidden)  # [B, H]
-
-        if graph_walk == PREFILL_PREFIX:
-            zeros = torch.zeros(last_hidden.shape[0], 1, dtype=torch.float32, device=last_hidden.device)
-            return BatchedModelOutput(row_outputs={"option_logprobs": zeros})
-
         option_ids = self._get_option_ids(last_hidden.device)
         logits = self.model.option_logits(last_hidden, option_ids)  # [B, max_classes] fp32
         return BatchedModelOutput(row_outputs={"option_logprobs": logits})

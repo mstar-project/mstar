@@ -3,14 +3,16 @@
 Same shape as ``gdn.py``: the pool's addressing arrives through
 ``ctx.plan_results`` and its per-layer blocks as plain tensor arguments, one
 wrapper per (label, walk) plans the batch, and the layer reaches both through
-the contract's ``causal_conv`` and ``mamba2``. The conv half reuses ``mstar.utils.causal_conv1d``; the
-recurrence is ``mamba2_kernels``: an in-place slot-indexed Triton step for
-decode and the sequential scan for prefill.
+the contract's ``causal_conv`` and ``mamba2``. The conv half reuses
+``mstar.utils.causal_conv1d`` and the recurrence uses ``mamba2_kernels``: an
+in-place slot-indexed Triton step for decode, vendored vLLM varlen SSD kernels
+(``mstar.utils.mamba_ssd``) for CUDA prefill, and the sequential scan on CPU and
+split steps.
 
-Decode is the hot path of a full-duplex model (one token per session per tick,
-every layer, every 80 ms) and is CUDA-graph safe: the step kernel reads the
-pool through the plan's slot buffer and writes it back in place. Prefill is a
-system prompt, short and rare, and runs eagerly on gathered state.
+Both decode and CUDA prefill are CUDA-graph safe: decode reads and updates the
+pool in place through per-row slot indices, and prefill stages conv metadata,
+varlen chunk layouts, and optional snapshot indices into fixed-address
+per-``(bucket, slot, label)`` buffers.
 """
 
 from __future__ import annotations
@@ -31,12 +33,23 @@ from mstar.engine.resources.linear_attn.base import (
 )
 from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnStep
 from mstar.engine.resources.linear_attn.mamba2_kernels import (
+    MAMBA2_PREFILL_CHUNK,
     PAD_SLOT_ID,
+    Mamba2Varlen,
     _effective_dt,
     _expand_groups,
     mamba2_scan,
     mamba2_scan_batched,
     mamba2_state_update,
+    mamba2_static_chunks,
+    mamba2_varlen_layout,
+    mamba2_varlen_prefill,
+    mamba2_varlen_view,
+)
+from mstar.engine.resources.linear_attn.wrappers import (
+    CONV_BLOCK_M,
+    ConvMetadata,
+    conv_programs,
 )
 from mstar.engine.resources.recurrent.config import Mamba2Geometry
 from mstar.engine.resources.recurrent.pool import (
@@ -47,7 +60,8 @@ from mstar.engine.resources.recurrent.pool import (
     SnapshotTarget,
 )
 from mstar.engine.resources.sequence_shard import state_passing, ulysses
-from mstar.engine.resources.step import Segment, SlotLease, StepContext
+from mstar.engine.resources.step import Segment, StepContext
+from mstar.utils.h2d import PinnedStager
 from mstar.utils.mamba_ssm_kernels import resolve_mamba_chunk_scan
 
 logger = logging.getLogger(__name__)
@@ -62,6 +76,20 @@ class _LiveRow:
     carried: bool
 
 
+@dataclass
+class _Mamba2PrefillBuffers:
+    """Static device buffers for one captured ``(bucket, slot, label)`` prefill slot."""
+
+    cu_seqlens: torch.Tensor            # [bs + 1] int32
+    conv_block: torch.Tensor            # [2 * conv_cap] int32
+    conv_metadata: ConvMetadata
+    conv_cap: int
+    varlen_layout: torch.Tensor         # int32 flat layout
+    has_snapshots: bool
+    conv_snap_pos: torch.Tensor | None  # [2 * bs] int32
+    conv_snap_slot: torch.Tensor | None  # [2 * bs] int32
+
+
 @dataclass(frozen=True)
 class Mamba2Plan:
     """Where this step's rows live and how long each is."""
@@ -73,10 +101,18 @@ class Mamba2Plan:
     snapshots: tuple[SnapshotTarget, ...] = ()
     host_slots: tuple[int, ...] = ()
     host_has_state: tuple[bool, ...] = ()
+    force_prefill: bool = False
+    cu_seqlens: torch.Tensor | None = None
+    conv_metadata: ConvMetadata | None = None
+    seqlens_cpu: torch.Tensor | None = None
+    varlen: Mamba2Varlen | None = None
+    has_initial_states: bool = True
+    conv_snap_pos: torch.Tensor | None = None
+    conv_snap_slot: torch.Tensor | None = None
 
     @property
     def is_decode(self) -> bool:
-        return bool(self.spans) and all(s == 1 for s in self.spans)
+        return not self.force_prefill and bool(self.spans) and all(s == 1 for s in self.spans)
 
 
 class Mamba2Manager(LinearAttnManager):
@@ -108,6 +144,9 @@ class Mamba2Manager(LinearAttnManager):
         self._chunk_scan = resolve_mamba_chunk_scan() if device.type == "cuda" else None
 
         self._cg_max_bs = 0
+        self._cg_prefill: dict[CGSlotKey, _Mamba2PrefillBuffers] = {}
+        self._i32_stager = PinnedStager(torch.int32)
+        self._conv_taps: torch.Tensor | None = None
         # label -> this step's plan, for `run`/`run_conv` to read
         self._current: dict[str, Mamba2Plan] = {}
         # label -> this rank's share of it, for a label the step splits over SP ranks
@@ -127,9 +166,27 @@ class Mamba2Manager(LinearAttnManager):
             self._chunk_scan = resolve_mamba_chunk_scan()
 
     def can_capture_step(self, step: LinearAttnStep, spec: CGSlotSpec | None = None) -> bool:
-        del spec
         spans = [max(seg.span, 0) for seg in step.segments or ()]
-        return bool(spans) and all(s == 1 for s in spans)
+        if not spans:
+            return False
+        is_decode = all(s == 1 for s in spans) and (spec is None or spec.max_row_tokens == 1)
+        if is_decode:
+            return True
+        if self._device.type != "cuda":
+            return False
+        if (
+            self._pool is not None
+            and self._pool.config.prefix_slots > 0
+            and (
+                self._null_slot_id < 0
+                or (
+                    any(self._pool.keyed_walks(seg.label) for seg in step.segments or ())
+                    and self._pool.chunk_alignment < self.geometry.conv_kernel_size - 1
+                )
+            )
+        ):
+            return False
+        return True
 
     # Step lifecycle
 
@@ -144,6 +201,167 @@ class Mamba2Manager(LinearAttnManager):
         if not addressing.snapshot_every or self._pool is None or walk not in self._pool.keyed_walks(label):
             return ()
         return addressing.snapshots
+
+    @staticmethod
+    def _make_conv_metadata(
+        batch_ptr: torch.Tensor, offset_ptr: torch.Tensor, tot: int, mlist_len: int,
+    ) -> ConvMetadata:
+        return ConvMetadata(
+            nums_dict={
+                CONV_BLOCK_M: {
+                    "tot": tot,
+                    "mlist_len": mlist_len,
+                    "mlist": None,
+                    "offsetlist": None,
+                    "batch_ptr": batch_ptr,
+                    "token_chunk_offset_ptr": offset_ptr,
+                }
+            },
+            batch_ptr=batch_ptr,
+            token_chunk_offset_ptr=offset_ptr,
+        )
+
+    def _build_prefill_stage(
+        self,
+        label: str,
+        spans: tuple[int, ...],
+        snaps: tuple[SnapshotTarget, ...],
+        ctx: StepContext,
+    ) -> tuple[torch.Tensor, ConvMetadata, torch.Tensor, Mamba2Varlen, torch.Tensor | None, torch.Tensor | None]:
+        """Stage prefill conv metadata, varlen SSD layout, and conv snapshot indices onto device.
+
+        Under a capture lease, reuses fixed-address per-``(bucket, slot, label)`` buffers so
+        CUDA graphs replay with updated spans and snapshot targets without reallocating.
+        """
+        num_rows = len(spans)
+        nonneg = [max(s, 0) for s in spans]
+        cu = [0]
+        for s in nonneg:
+            cu.append(cu[-1] + s)
+        rows, offsets = conv_programs(nonneg)
+        needed = len(rows)
+
+        lease = ctx.slot_lease
+        snap_tuples = tuple((t.row, t.offset, t.slot) for t in snaps if t.slot not in (PAD_SLOT_ID, self._null_slot_id))
+        conv_width = self.geometry.conv_kernel_size - 1
+        use_device_conv_snaps = bool(snap_tuples) and all(off >= conv_width for _, off, _ in snap_tuples)
+
+        need_taps = use_device_conv_snaps or (
+            lease is not None and self._pool is not None and self._pool.config.prefix_slots > 0
+        )
+        if need_taps and (
+            self._conv_taps is None
+            or self._conv_taps.numel() != conv_width
+            or self._conv_taps.device != self._device
+        ):
+            self._conv_taps = torch.arange(-conv_width, 0, dtype=torch.int64, device=self._device)
+
+        if lease is not None:
+            key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
+            buf = self._cg_prefill.get(key)
+            has_snaps = bool(self._pool is not None and self._pool.config.prefix_slots > 0)
+            num_tokens = lease.bucket.num_tokens
+            if buf is None:
+                conv_cap = max(needed, num_tokens // CONV_BLOCK_M + num_rows, 1)
+                cu_buf = torch.zeros(num_rows + 1, dtype=torch.int32, device=self._device)
+                conv_block = torch.full((2 * conv_cap,), PAD_SLOT_ID, dtype=torch.int32, device=self._device)
+                batch_ptr, offset_ptr = conv_block[:conv_cap], conv_block[conv_cap:]
+                conv_meta = self._make_conv_metadata(batch_ptr, offset_ptr, conv_cap, conv_cap)
+                n_chunks = mamba2_static_chunks(
+                    num_rows, num_tokens, MAMBA2_PREFILL_CHUNK, has_snapshots=has_snaps,
+                )
+                layout_len = (3 * num_rows + 2) + (4 * num_rows if has_snaps else 0) + 2 * n_chunks
+                varlen_buf = torch.zeros(layout_len, dtype=torch.int32, device=self._device)
+                snap_pos_buf = (
+                    torch.zeros(2 * num_rows, dtype=torch.int32, device=self._device) if has_snaps else None
+                )
+                snap_slot_buf = (
+                    torch.full((2 * num_rows,), self._null_slot_id, dtype=torch.int32, device=self._device)
+                    if has_snaps
+                    else None
+                )
+                buf = self._cg_prefill[key] = _Mamba2PrefillBuffers(
+                    cu_seqlens=cu_buf,
+                    conv_block=conv_block,
+                    conv_metadata=conv_meta,
+                    conv_cap=conv_cap,
+                    varlen_layout=varlen_buf,
+                    has_snapshots=has_snaps,
+                    conv_snap_pos=snap_pos_buf,
+                    conv_snap_slot=snap_slot_buf,
+                )
+
+            assert needed <= buf.conv_cap, (needed, buf.conv_cap)
+            self._i32_stager.copy_(buf.cu_seqlens, cu)
+            conv_host = [PAD_SLOT_ID] * (2 * buf.conv_cap)
+            conv_host[:needed] = rows
+            conv_host[buf.conv_cap : buf.conv_cap + needed] = offsets
+            self._i32_stager.copy_(buf.conv_block, conv_host)
+
+            layout_host = mamba2_varlen_layout(
+                nonneg,
+                num_tokens=num_tokens,
+                chunk=MAMBA2_PREFILL_CHUNK,
+                snapshots=snap_tuples if buf.has_snapshots else None,
+                null_slot_id=self._null_slot_id,
+            )
+            assert len(layout_host) == buf.varlen_layout.numel(), (len(layout_host), buf.varlen_layout.numel())
+            self._i32_stager.copy_(buf.varlen_layout, layout_host)
+
+            if buf.has_snapshots:
+                assert buf.conv_snap_pos is not None and buf.conv_snap_slot is not None
+                snap_cap = 2 * num_rows
+                assert len(snap_tuples) <= snap_cap, (len(snap_tuples), snap_cap)
+                pos_host = [0] * snap_cap
+                slot_host = [self._null_slot_id] * snap_cap
+                for i, (row_idx, off, slot) in enumerate(snap_tuples):
+                    assert off >= conv_width, (
+                        f"mamba2 captured conv snapshot offset {off} < conv_width {conv_width}"
+                    )
+                    pos_host[i] = cu[row_idx] + off
+                    slot_host[i] = slot
+                self._i32_stager.copy_(buf.conv_snap_pos, pos_host)
+                self._i32_stager.copy_(buf.conv_snap_slot, slot_host)
+
+            varlen = mamba2_varlen_view(
+                buf.varlen_layout, num_rows, chunk=MAMBA2_PREFILL_CHUNK, has_snapshots=buf.has_snapshots,
+            )
+            seqlens_cpu = torch.tensor(nonneg, dtype=torch.int32)
+            return buf.cu_seqlens, buf.conv_metadata, seqlens_cpu, varlen, buf.conv_snap_pos, buf.conv_snap_slot
+
+        # Eager CUDA prefill: allocate right-sized staged buffers.
+        cu_dev = torch.empty(num_rows + 1, dtype=torch.int32, device=self._device)
+        self._i32_stager.copy_(cu_dev, cu)
+        conv_cap = max(needed, 1)
+        conv_block = torch.empty(2 * conv_cap, dtype=torch.int32, device=self._device)
+        conv_host = [PAD_SLOT_ID] * (2 * conv_cap)
+        conv_host[:needed] = rows
+        conv_host[conv_cap : conv_cap + needed] = offsets
+        self._i32_stager.copy_(conv_block, conv_host)
+        batch_ptr, offset_ptr = conv_block[:conv_cap], conv_block[conv_cap:]
+        conv_meta = self._make_conv_metadata(batch_ptr, offset_ptr, conv_cap, needed)
+        has_snaps = bool(snap_tuples)
+        layout_host = mamba2_varlen_layout(
+            nonneg,
+            num_tokens=None,
+            chunk=MAMBA2_PREFILL_CHUNK,
+            snapshots=snap_tuples if has_snaps else None,
+            null_slot_id=self._null_slot_id,
+        )
+        layout_dev = torch.empty(len(layout_host), dtype=torch.int32, device=self._device)
+        self._i32_stager.copy_(layout_dev, layout_host)
+        varlen = mamba2_varlen_view(
+            layout_dev, num_rows, chunk=MAMBA2_PREFILL_CHUNK, has_snapshots=has_snaps,
+        )
+        conv_snap_pos: torch.Tensor | None = None
+        conv_snap_slot: torch.Tensor | None = None
+        if use_device_conv_snaps:
+            conv_snap_pos = torch.empty(len(snap_tuples), dtype=torch.int32, device=self._device)
+            conv_snap_slot = torch.empty(len(snap_tuples), dtype=torch.int32, device=self._device)
+            self._i32_stager.copy_(conv_snap_pos, [cu[r] + off for r, off, _ in snap_tuples])
+            self._i32_stager.copy_(conv_snap_slot, [slot for _, _, slot in snap_tuples])
+        seqlens_cpu = torch.tensor(nonneg, dtype=torch.int32)
+        return cu_dev, conv_meta, seqlens_cpu, varlen, conv_snap_pos, conv_snap_slot
 
     def plan(self, step: LinearAttnStep, ctx: StepContext):
         assert not (self._preplanned and ctx.is_preplan), (
@@ -163,16 +381,33 @@ class Mamba2Manager(LinearAttnManager):
             num_rows = len(spans)
             addr = addressing[label]
             snaps = self._snapshot_targets(label, addr, ctx)
-            host_slots = (
-                tuple(addr.host_slot_indices[:num_rows])
-                if addr.host_slot_indices is not None
-                else tuple(addr.slot_indices[:num_rows].tolist())
-            )
-            host_has_state = (
-                tuple(addr.host_has_state[:num_rows])
-                if addr.host_has_state is not None
-                else tuple(addr.has_state[:num_rows].tolist())
-            )
+            is_decode = not ctx.force_prefill and bool(spans) and all(s == 1 for s in spans)
+            split = self._plan_split(label, list(spans), addr, ctx)
+            if split is not None:
+                self._split_rows[label] = split
+
+            cu_seqlens = conv_meta = seqlens_cpu = varlen = conv_snap_pos = conv_snap_slot = None
+            host_slots: tuple[int, ...] = ()
+            host_has_state: tuple[bool, ...] = ()
+            has_initial_states = True
+            if not is_decode and split is None and self._device.type == "cuda":
+                cu_seqlens, conv_meta, seqlens_cpu, varlen, conv_snap_pos, conv_snap_slot = (
+                    self._build_prefill_stage(label, spans, snaps, ctx)
+                )
+                if ctx.slot_lease is None and addr.host_has_state is not None:
+                    has_initial_states = any(addr.host_has_state[:num_rows])
+            elif not is_decode:
+                host_slots = (
+                    tuple(addr.host_slot_indices[:num_rows])
+                    if addr.host_slot_indices is not None
+                    else tuple(addr.slot_indices[:num_rows].tolist())
+                )
+                host_has_state = (
+                    tuple(addr.host_has_state[:num_rows])
+                    if addr.host_has_state is not None
+                    else tuple(addr.has_state[:num_rows].tolist())
+                )
+
             self._current[label] = Mamba2Plan(
                 # every row addresses a slot (padding rows keep pointing at the
                 # sink, or carry NO_SLOT), so the plan is a narrow of the pool's
@@ -183,10 +418,15 @@ class Mamba2Manager(LinearAttnManager):
                 snapshots=snaps,
                 host_slots=host_slots,
                 host_has_state=host_has_state,
+                force_prefill=ctx.force_prefill,
+                cu_seqlens=cu_seqlens,
+                conv_metadata=conv_meta,
+                seqlens_cpu=seqlens_cpu,
+                varlen=varlen,
+                has_initial_states=has_initial_states,
+                conv_snap_pos=conv_snap_pos,
+                conv_snap_slot=conv_snap_slot,
             )
-            split = self._plan_split(label, list(spans), addr, ctx)
-            if split is not None:
-                self._split_rows[label] = split
         if ctx.is_preplan:
             self._preplanned = True
             self._cached_plan_output = self._current, self._split_rows
@@ -243,6 +483,44 @@ class Mamba2Manager(LinearAttnManager):
                 activation=activation, conv_state_indices=plan.slots,
                 null_block_id=self._null_slot_id,
             )
+        if plan.cu_seqlens is not None and plan.conv_metadata is not None:
+            saved_init: dict[int, torch.Tensor] | None = None
+            cu_host: list[int] | None = None
+            if plan.conv_snap_pos is not None and plan.conv_snap_slot is not None:
+                assert self._conv_taps is not None
+                window = (plan.conv_snap_pos.to(torch.int64)[:, None] + self._conv_taps).clamp_min(0)
+                conv_layer.index_copy_(
+                    0, plan.conv_snap_slot.to(torch.int64), x[window].transpose(1, 2).to(conv_layer.dtype),
+                )
+            elif plan.snapshots:
+                width = conv_layer.shape[-1]
+                cu_host = [0]
+                for span in plan.spans:
+                    cu_host.append(cu_host[-1] + max(span, 0))
+                slots_host = plan.host_slots or tuple(plan.slots.tolist())
+                has_host = plan.host_has_state or tuple(plan.has_state.tolist())
+                saved_init = {
+                    t.row: conv_layer[slots_host[t.row]].clone()
+                    for t in plan.snapshots
+                    if t.offset < width and has_host[t.row]
+                }
+            out = causal_conv1d_fn(
+                x=x.transpose(0, 1),
+                weight=weight, bias=bias,
+                conv_states=conv_layer,
+                query_start_loc=plan.cu_seqlens,
+                cache_indices=plan.slots,
+                has_initial_state=plan.has_state,
+                activation=activation,
+                pad_slot_id=PAD_SLOT_ID,
+                null_block_id=self._null_slot_id,
+                seqlens_cpu=plan.seqlens_cpu,
+                metadata=plan.conv_metadata,
+            )
+            if saved_init is not None and cu_host is not None:
+                self._save_conv_snapshots(x, conv_layer, cu_host, plan.snapshots, saved_init)
+            return out.transpose(0, 1)
+
         cu = [0]
         for span in plan.spans:
             cu.append(cu[-1] + span)
@@ -335,6 +613,14 @@ class Mamba2Manager(LinearAttnManager):
                 x, dt, a, b, c, ssm_layer, plan.slots, d=d, dt_bias=dt_bias,
                 dt_softplus=True, time_step_limit=self._time_step_limit,
                 pad_slot_id=PAD_SLOT_ID,
+            )
+        if plan.varlen is not None:
+            return mamba2_varlen_prefill(
+                x, dt, a, b, c, ssm_layer, plan.slots, plan.has_state, plan.varlen,
+                d=d, dt_bias=dt_bias, dt_softplus=True,
+                time_step_limit=self._time_step_limit,
+                pad_slot_id=PAD_SLOT_ID, null_slot_id=self._null_slot_id,
+                has_initial_states=plan.has_initial_states,
             )
         return self._scan_rows(plan, x, dt, b, c, ssm_layer, a, d, dt_bias)
 
@@ -536,9 +822,5 @@ class Mamba2Manager(LinearAttnManager):
     def cleanup(self):
         self._current.clear()
         self._split_rows.clear()
-
-
-# kept for symmetry with gdn.py's per-(bucket, slot, label) wrapper stores; the
-# Mamba-2 plan owns no device buffers of its own (it narrows the pool's), so a
-# capture bucket needs nothing sized ahead
-_ = CGSlotKey, SlotLease
+        self._cg_prefill.clear()
+        self._conv_taps = None
