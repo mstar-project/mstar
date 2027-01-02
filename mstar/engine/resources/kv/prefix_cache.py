@@ -20,7 +20,7 @@ from mstar.engine.resources.kv.stream import CacheStream, Lease, PrefixChain, Sp
 from mstar.engine.resources.step import Segment, StepContext
 
 if TYPE_CHECKING:
-    from mstar.engine.resources.kv.manager import Dropped, KVManager, PublishedKVInfo
+    from mstar.engine.resources.kv.manager import KVManager, PublishedKVInfo
 
 logger = logging.getLogger(__name__)
 
@@ -508,16 +508,16 @@ class PrefixCache:
         for_state = sum(len(state) for state in states if state)
         return lent - min(for_state, max(0, self._config.request_pages - asked + lent))
 
-    def lent_hits(self, rid: str, dropped: "Dropped") -> int:
-        """The pages a dropped ``rid``'s rebuild takes for nothing: the first group's pages of its prompt that another
-        request holds, up to the lease its probe can take (`_lease_reach`), less a recurrent state at their end
-        (`_hit_discount`)."""
+    def lent_hits(self, rid: str, asked: int, held: int) -> int:
+        """The pages the rebuild of a dropped ``rid``, which asks for ``asked`` pages and held ``held`` tokens, takes
+        for nothing: the first group's pages of its prompt that another request holds, up to the lease its probe can
+        take (`_lease_reach`), less a recurrent state at their end (`_hit_discount`)."""
         if self._index is None:
             return 0
-        pages = max(dropped.held - 1, 0) // self._config.tokens_per_page
+        pages = max(held - 1, 0) // self._config.tokens_per_page
         return sum(
             self._hit_discount(
-                dropped.returns, rooted, self._match_capped(rooted, min(stream.chain.keyed_pages, pages))[1][0],
+                asked, rooted, self._match_capped(rooted, min(stream.chain.keyed_pages, pages))[1][0],
             )
             for stream in self._streams[rid].values()
             if stream.chain is not None and (rooted := stream.chain.rooted) is not None
@@ -545,7 +545,7 @@ class PrefixCache:
             if chain is None or cursor.done >= len(chain.spans):
                 return None
             step = cursor.next_step(graph_walk)
-            prompt = sum(span.length for span in chain.spans) if self._dropped.get(rid) is None else None
+            prompt = sum(span.length for span in chain.spans) if rid not in self._dropped else None
             self._check_positions(step, chain.spans[cursor.done], graph_walk, inputs)
             cursor.custom_positions = inputs.custom_pos_ids is not None
             if disagreement := self._disagreement(stream, graph_walk, inputs):
@@ -583,11 +583,11 @@ class PrefixCache:
     def _lease_reach(self, rid: str, stream: CacheStream) -> int:
         """The tokens ``stream``'s lease holds, or for a dropped request at most a hit boundary under the tokens its
         KV held: its rebuild writes only those, and runs at least one."""
-        dropped = self._dropped.get(rid)
-        if dropped is None:
+        written = self._dropped.get(rid)
+        if written is None:
             return stream.lease.end
         unit = self.hit_unit
-        return min(stream.lease.end, max(dropped.held - 1, 0) // unit * unit)
+        return min(stream.lease.end, max(written - 1, 0) // unit * unit)
 
     @staticmethod
     def _answer(
@@ -634,10 +634,10 @@ class PrefixCache:
             # The lock was dropped to hash, so another thread's probe may have taken the lease already.
             if stream.lease is None:
                 limit = self.takeable(rooted)
-                dropped = self._dropped.get(rid)
-                if dropped is not None:
+                written = self._dropped.get(rid)
+                if written is not None:
                     # a rebuild writes only what the dropped stream held, and runs at least one token (`_lease_reach`)
-                    limit = min(limit, max(dropped.held - 1, 0) // self._config.tokens_per_page)
+                    limit = min(limit, max(written - 1, 0) // self._config.tokens_per_page)
                 held, matched = self._match(rooted, limit)
                 if self._world_size == 1:
                     self._index.touch([page for group in matched for page in group])
@@ -650,7 +650,7 @@ class PrefixCache:
                     # above one rank the owner counts `link` reads can differ between ranks
                     self._index.link(matched[0])
                 # If an image ends inside the next page, look up its cached partial page.
-                bound = total if dropped is None else min(total, limit * self._config.tokens_per_page)
+                bound = total if written is None else min(total, limit * self._config.tokens_per_page)
                 image_end = self._image_end(ends, held, bound)
                 image_page = copy_page = None
                 if image_end is not None:
@@ -664,7 +664,7 @@ class PrefixCache:
                             self._pool.release(rid, stream, cached, windows=())
                         else:
                             image_page, copy_page, held = cached[0], own[0], end
-                if dropped is not None:
+                if written is not None:
                     self.rebuild_pages[node_name] = self.rebuild_pages.get(node_name, 0) + len(matched[0])
                 if held:
                     stream.lease = Lease(held, matched, image_page, copy_page)

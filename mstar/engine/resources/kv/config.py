@@ -128,7 +128,7 @@ class KVConfig(ABC):
         window sizes rather than its requests."""
         return None
 
-    def reserves_footprint(self, rebuilds: bool) -> bool:
+    def reserves_footprint(self, rebuilds: bool, shares_node: bool) -> bool:
         """`NodeResourceSpec.reserves_footprint` for a pool of this config. False by default."""
         return False
 
@@ -352,11 +352,12 @@ class PagedKVConfig(KVConfig):
             and (checkpoint_named or bool(self.prefix_cache_salt))
         )
 
-    def reserves_footprint(self, rebuilds: bool) -> bool:
-        """Where no drop can free a request's pages (no node rebuilds) and no host pool can take them, as
+    def reserves_footprint(self, rebuilds: bool, shares_node: bool) -> bool:
+        """Where no drop can free a request's pages (no node rebuilds) and no move to the host can, as
         `KVAdmission._ask` decides it. Unpausable output only adds to what reserves, so this asks about a request that
         streams none."""
-        return KVReqConfig(rebuildable=rebuilds).reserves_footprint(host_pages=self.cpu_offload_pages > 0)
+        host_moves = self.cpu_offload_pages > 0 and not shares_node
+        return KVReqConfig(rebuildable=rebuilds).reserves_footprint(host_moves)
 
     def place(self, joint: "JointGroups | None", pool: str) -> "ContextParallel | None":
         """This rank's placement of the pool, resolved from ``context_parallel``; None when it is off.
@@ -808,12 +809,12 @@ class KVReqConfig(ResourceReqConfig):
     unpausable: bool = False
     rebuildable: bool = True
 
-    def reserves_footprint(self, host_pages: bool) -> bool:
+    def reserves_footprint(self, host_moves: bool) -> bool:
         """Whether this request reserves at admission the pages it grows into, not only its prompt's. A request that
-        streams an output that can't pause, or that no drop here can free and no host pool (``host_pages``) can take,
-        would otherwise wait holding its pages once it ran short, so it waits at admission instead. `KVAdmission._ask`
-        decides each request by this, and `check_kv_pools_fit` sizes a deployment's pools by it."""
-        return self.unpausable or not (self.rebuildable or host_pages)
+        streams an output that can't pause, or that neither a drop here nor a move to the host (``host_moves``) can
+        free, would otherwise wait holding its pages once it ran short, so it waits at admission instead.
+        `KVAdmission._ask` decides each request by this, and `check_kv_pools_fit` sizes a deployment's pools by it."""
+        return self.unpausable or not (self.rebuildable or host_moves)
 
     def apply_conductor_config(
         self,
@@ -1232,8 +1233,8 @@ class KVSpec(NodeResourceSpec):
         """Forwarded to the config, as `apply_yaml_overrides` is: how requests fill a pool is the storage strategy's."""
         return self.config.capacity_problem(self, requests, request, axis_sizes)
 
-    def reserves_footprint(self, rebuilds: bool) -> bool:
-        return self.config.reserves_footprint(rebuilds)
+    def reserves_footprint(self, rebuilds: bool, shares_node: bool) -> bool:
+        return self.config.reserves_footprint(rebuilds, shares_node)
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         return isinstance(self.config, PagedKVConfig) and self.config.keeps_prefix_cache(world_size, checkpoint_named)

@@ -1150,7 +1150,7 @@ def test_a_drop_takes_the_slots_its_rebuild_writes_and_the_rebuild_writes_them(p
     tokens = rebuilds.tokens(R, NODE, prefilling)
     assert kv.check_drop(R, tokens) is None, f"the drop refused {tokens} slots for a KV that holds them"
     kv.drop(R, tokens)
-    held = kv._dropped[R].held
+    held = kv._dropped[R]
     rebuild = rebuilds.start(R, NODE, prefilling)
     if rebuild is not None:
         kv.prepare_rebuild(R, rebuild)

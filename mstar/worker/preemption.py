@@ -58,7 +58,8 @@ class Preemption:
         self._waits_logged: dict[tuple[str, str], tuple[float, int]] = {}
         self._flip_waits_logged: dict[tuple[str, str], tuple[float, int]] = {}
         self._moves_logged: dict[str, tuple[float, int]] = {}
-        self._walked: tuple | None = None
+        # what the last walk that moved nothing read: the refusals, the moves, and each refused request's room
+        self._walked: tuple[list, list, list[int]] | None = None
 
     def preempt(self, node_batch: ExecutingBatch) -> bool:
         """`KVAdmission.preempt` chooses victims for the request that hit KV OOM. Move each victim to the host or
@@ -109,20 +110,26 @@ class Preemption:
         pool that doesn't move, holds up no younger one, and one the room now fits moves nothing, so no younger one
         takes that room.
 
-        A walk that moved nothing runs again only once the refusals or what the pools can move have changed. A
-        refusal's mark changes once its room grows, but a request becomes droppable when its ids land, which grows
-        nothing."""
+        A walk that moved nothing runs again only once the refusals or what the pools can move have changed, or a
+        refused request has more room than any such walk found. A request becomes droppable when its ids land, which
+        grows nothing. And the room can shrink after a refusal measured it, and grow again without reaching that."""
         if not any(kv.cache.admission.any_stalled() for kv in self._caches.values()):
             return
         engine = self._engine_manager.engine
         refusals = engine.refusals()
         moves = [kv.cache.admission.stalled_moves(self._droppable(kv, engine)) for kv in self._caches.values()]
-        walked = (refusals, moves)
-        if walked == self._walked:
-            return
+        caches = [self._caches.get(refusal.key) for refusal in refusals]
+        rooms = [
+            0 if kv is None else kv.cache.admission.room_for(refusal.rid)
+            for kv, refusal in zip(caches, refusals, strict=True)
+        ]
+        if self._walked is not None and self._walked[:2] == (refusals, moves):
+            tried = self._walked[2]
+            if all(room <= most for room, most in zip(rooms, tried, strict=True)):
+                return
+            rooms = [max(pair) for pair in zip(rooms, tried, strict=True)]
         self._walked = None
-        for refusal in refusals:
-            kv = self._caches.get(refusal.key)
+        for kv, refusal in zip(caches, refusals, strict=True):
             if kv is None or not self._moves(kv, refusal.node_name):
                 continue
             newer = engine.newer_than(refusal.rid)
@@ -132,7 +139,7 @@ class Preemption:
             if victims is not None:
                 self._move(kv, self.counts[refusal.node_name], victims, refusal.rid)
                 return
-        self._walked = walked
+        self._walked = refusals, moves, rooms
 
     def rebuilt(self, rid: int, node_name: str, tokens: int) -> None:
         """Count the ``tokens`` a row of ``rid``'s rebuild on ``node_name`` ran."""

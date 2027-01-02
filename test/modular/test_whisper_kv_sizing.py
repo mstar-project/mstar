@@ -1,12 +1,11 @@
 """Whisper's decoder caches hold the requests the deployment admits.
 
 A request keeps its 1500-token encoder context (12 cross-attention pages) from
-prefill to its last token. When more requests are in flight than the cache
-holds, a prefill batch is refused and the worker offloads decoding requests to
-admit it, over and over. The shipped configs cap ``max_concurrent_requests``
-at what both caches hold, ``validate_config_yaml`` checks the two agree, and
-the conductor queues the rest. These tests drive the real conductor gate and
-the real page allocator on the CPU; no weights are loaded.
+prefill to its last token, and reserves the pages of its whole reply before it
+starts, so a request past what the caches hold waits at admission. The shipped
+configs cap ``max_concurrent_requests`` at what both caches hold, and the
+conductor queues the rest. These tests drive the real conductor gate and the
+real page allocator on the CPU; no weights are loaded.
 """
 
 from __future__ import annotations
@@ -176,7 +175,7 @@ def test_shipped_yaml_caps_requests_at_what_the_caches_hold(name):
     model = _make_model()
     assert cfg["max_concurrent_requests"] == WhisperModel.MAX_CONCURRENT_REQUESTS
     model.validate_config_yaml(cfg, str(path))
-    # the YAML tunes host offload only; the pools validated are the pools built
+    # the pools validated are the pools built
     specs = node_resources(model)
     apply_yaml_overrides(specs, cfg)
     pages = {s.resource_key: s.config.max_num_pages for s in specs if isinstance(s, KVSpec)}
@@ -185,30 +184,24 @@ def test_shipped_yaml_caps_requests_at_what_the_caches_hold(name):
     }
 
 
-def test_a_cap_past_either_cache_is_refused():
-    """With host pages, as the shipped configs give both caches, a request is admitted on its prompt and can run
-    short, so the caches hold the cap's requests at full length."""
+@pytest.mark.parametrize("host_pages", [0, 128])
+def test_requests_past_what_the_caches_hold_wait_at_admission(host_pages):
+    """No drop can free a Whisper request, and a move to the host would have to take it out of both caches at once. So
+    each one reserves both footprints before it starts, and a cache needs to hold only one, whatever the cap."""
     model = _make_model()
     cap = WhisperModel.MAX_CONCURRENT_REQUESTS
 
     def resources(**caches):
         keys = (KV_CACHE, CROSS_KV_CACHE)
-        return {"resources": {key: {"cpu_offload_pages": 128, **caches.get(key, {})} for key in keys}}
+        return {"resources": {key: {"cpu_offload_pages": host_pages, **caches.get(key, {})} for key in keys}}
 
-    with pytest.raises(ValueError, match=f"resources.{KV_CACHE} "):
-        model.validate_config_yaml({"max_concurrent_requests": cap + 1, **resources()}, "x.yaml")
-    roomy_self_kv = resources(**{KV_CACHE: {"max_num_pages": 4096}})
-    with pytest.raises(ValueError, match=CROSS_KV_CACHE):
-        model.validate_config_yaml({"max_concurrent_requests": cap + 1, **roomy_self_kv}, "x.yaml")
-    # the old 192-page context cache: 16 requests need 16 x 12 pages and the sink
-    old = resources(**{CROSS_KV_CACHE: {"max_num_pages": 192}})
-    with pytest.raises(ValueError, match="need 193 pages"):
-        model.validate_config_yaml({"max_concurrent_requests": 16, **old}, "x.yaml")
-    model.validate_config_yaml({"max_concurrent_requests": 15, **old}, "x.yaml")
-    # smaller pages: more of them per request
-    with pytest.raises(ValueError, match=f"resources.{KV_CACHE} "):
-        small_pages = resources(**{KV_CACHE: {"page_size": 64}})
-        model.validate_config_yaml({"max_concurrent_requests": cap, **small_pages}, "x.yaml")
+    # a request's pages and the sink's
+    for cache, pages in ((CROSS_KV_CACHE, 12 + 1), (KV_CACHE, 4 + 1)):
+        one = resources(**{cache: {"max_num_pages": pages}})
+        model.validate_config_yaml({"max_concurrent_requests": cap, **one}, "x.yaml")
+        with pytest.raises(ValueError, match=rf"resources\.{cache}\b"):
+            none = resources(**{cache: {"max_num_pages": pages - 1}})
+            model.validate_config_yaml({"max_concurrent_requests": 1, **none}, "x.yaml")
 
 
 def test_a_cap_past_the_decoder_states_slots_is_refused():
@@ -246,8 +239,8 @@ def test_capped_arrivals_queue_instead_of_refusing_a_prefill():
 
 
 def test_uncapped_arrivals_refuse_prefills_once_the_cache_is_full():
-    """The same arrivals with no cap: everything is dispatched, and the batches
-    past the cache are refused, which is what sends the worker evicting."""
+    """The same arrivals with no cap and no admission: everything is dispatched, and
+    the batches past the cache are refused."""
     model = _make_model()
     refused, peak = _serve(model, _conductor(None), arrivals=3 * WhisperModel.MAX_CONCURRENT_REQUESTS)
     assert refused > 0

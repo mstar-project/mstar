@@ -252,9 +252,8 @@ class OffloadDelta:
         self.labels.insert(at, label)
 
     def cancel(self, rid: str, kind: MoveKind, pool: str) -> bool:
-        """Drop the last move if it is ``kind`` on ``rid`` in ``pool`` and moves no victims, and return whether a move
-        was dropped."""
-        if not (self.rids and (self.rids[-1], self.kinds[-1], self.pools[-1]) == (rid, kind, pool)) or self.victims[-1]:
+        """Drop the last move if it is ``kind`` on ``rid`` in ``pool``, and return whether a move was dropped."""
+        if not (self.rids and (self.rids[-1], self.kinds[-1], self.pools[-1]) == (rid, kind, pool)):
             return False
         for column in self._columns():
             column.pop()

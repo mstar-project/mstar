@@ -155,7 +155,7 @@ def test_the_oldest_request_leaves_no_page_when_it_returns_from_a_drop():
     _running(kv, "d", 1, arrival=3)
     assert not _admitted(kv, "v")
     _remove(kv, "r")
-    assert kv.pool.room() == kv._dropped["v"].returns and kv.pool.next_pages == 2
+    assert kv.pool.room() == kv.admission.asks["v"] and kv.pool.next_pages == 2
 
     assert _admitted(kv, "v")
 
@@ -182,7 +182,7 @@ def test_a_dropped_request_returns_only_with_the_pages_left_that_others_take_nex
     _drop(kv, "v")
     assert _step(kv, "r", 1).ok
     _remove(kv, "s")
-    assert kv._dropped["v"].returns == kv.pool.room()
+    assert kv.admission.asks["v"] == kv.pool.room()
 
     assert not _admitted(kv, "v"), "v returned into the page r takes next"
     _remove(kv, "r")

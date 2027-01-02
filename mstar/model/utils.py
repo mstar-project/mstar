@@ -756,9 +756,10 @@ def check_kv_pools_fit(
 
     A request keeps its pages from prefill to its last token. Where every request
     reserves its whole footprint at admission (the spec's `reserves_footprint`: on
-    a paged pool none of whose nodes can rebuild a request and with no host pages),
-    it waits there until it fits, so the pool needs to hold only one
-    request at full length next to its sink page. Elsewhere a request admitted on
+    a paged pool none of whose nodes can rebuild a request, and with no host pages
+    or beside another paged pool on a node), it waits there until it fits, so the
+    pool needs to hold only one request at full length next to its sink page.
+    Elsewhere a request admitted on
     its prompt may run short, and a drop, an offload to the host or a wait until
     requests time out costs far more than queueing would, so the cap's requests at
     full length must fit; the conductor queues the rest. The helper's warnings go to the
@@ -779,10 +780,10 @@ def check_kv_pools_fit(
     cap = config.get("max_concurrent_requests")
     if cap is None:
         log.warning(
-            "%s sets no max_concurrent_requests: past the requests the KV caches "
-            "hold, new ones aren't queued. A cache with cpu_offload_pages offloads "
-            "decoding requests to admit them, and one without stalls until requests "
-            "time out", config_path,
+            "%s sets no max_concurrent_requests, so its KV caches aren't checked "
+            "against one. Requests past what a cache holds wait for pages, and "
+            "where a request is admitted on its prompt alone, one that runs short "
+            "is paused", config_path,
         )
         return
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
@@ -822,7 +823,11 @@ def check_kv_pools_fit(
         ]
         request = requests.get(spec.resource_key)
         problem = spec.capacity_problem(cap, request, axis_sizes)
-        if problem is not None and spec.reserves_footprint(rebuilds=bool(spec.nodes & rebuilding)):
+        others = [other for other in specs if other.resource_key in paged and other is not spec]
+        shares_node = any(other.nodes & spec.nodes for other in others)
+        if problem is not None and spec.reserves_footprint(
+            rebuilds=bool(spec.nodes & rebuilding), shares_node=shares_node,
+        ):
             problem = spec.capacity_problem(1, request, axis_sizes)
             if problem is None:
                 log.info(
