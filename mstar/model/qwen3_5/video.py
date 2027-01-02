@@ -68,7 +68,7 @@ def sample_video(path: str, video_processor, name: str = "Qwen3.5") -> SampledVi
 
     from mstar.model.components.media_io import video_metadata_dict
 
-    budget = VideoBudget()
+    budget = VideoBudget(bytes_per_pixel=3)
 
     def sampler(metadata, **kwargs):
         indices = video_processor.sample_frames(

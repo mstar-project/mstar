@@ -637,8 +637,8 @@ class VJepa2Model(Model):
             if not (height and width):
                 # a header without the frame size: one frame says
                 height, width = decode_video(filepath, indices[:1]).data.shape[-2:]
-        # charged for every sampled frame, though a rollout decodes fewer
-        VideoBudget().add(height, width, len(indices))
+        # Reserve both uint8 RGB copies for every sample since PyAV keeps the frames while stacking them.
+        VideoBudget(bytes_per_pixel=6).add(height, width, len(indices))
 
         metadata["sampled_indices"] = indices
         metadata["original_num_frames"] = total

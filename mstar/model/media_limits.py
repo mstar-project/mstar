@@ -6,7 +6,7 @@ check what a file will decode to, not how big it is. A refusal is a
 ``ValueError``, which the data worker answers with a 400, as is a file its
 decoder can't read (:func:`decoding_upload`).
 
-The pixel and audio caps hold for a whole request: while the data worker loads
+The caps hold for a whole request: while the data worker loads
 a request's files inside :class:`RequestMediaBudget`, every check also counts
 against what the request's other files use, whether finished or still loading.
 """
@@ -37,11 +37,9 @@ def video_decode_threads() -> int:
 
 # PIL's DecompressionBombWarning threshold (about 9459 x 9459 RGB)
 DEFAULT_MAX_IMAGE_PIXELS = 89_478_485
-# about 39 s of 720p30, or 2.6 min of 640x360 at 30 fps, decoded at once: a
-# full decode of every short (up to 2 min) Video-MME clip fits
-DEFAULT_MAX_VIDEO_PIXELS = 1 << 30
+DEFAULT_MAX_VIDEO_BYTES = 3 * (1 << 30)
 # the least a decoded frame counts against the video cap
-MIN_FRAME_PIXELS = 64 * 64
+MIN_FRAME_BYTES = 64 * 64 * 3
 DEFAULT_MAX_MEDIA_FILES = 16
 # twice the transcription endpoint's 30 min upload cap, so one such upload fits
 # whatever its decoded length rounds to
@@ -79,10 +77,9 @@ def largest_image_patches(image_processor) -> int:
     return min(image_processor.size["longest_edge"], max_image_pixels()) // image_processor.patch_size ** 2
 
 
-def max_video_pixels() -> int:
-    """``MSTAR_MAX_VIDEO_PIXELS``: pixels a request's videos may decode to,
-    summed over the frames the loader decodes from each."""
-    return _positive_int_env("MSTAR_MAX_VIDEO_PIXELS", DEFAULT_MAX_VIDEO_PIXELS)
+def max_video_bytes() -> int:
+    """``MSTAR_MAX_VIDEO_BYTES``: bytes allowed for decoded frames across a request's videos."""
+    return _positive_int_env("MSTAR_MAX_VIDEO_BYTES", DEFAULT_MAX_VIDEO_BYTES)
 
 
 def max_media_files() -> int:
@@ -107,7 +104,12 @@ def check_media_limits() -> None:
     from PIL import Image
 
     limit = max_image_pixels()
-    max_video_pixels()
+    if os.environ.get("MSTAR_MAX_VIDEO_PIXELS", "").strip():
+        raise ValueError(
+            "MSTAR_MAX_VIDEO_PIXELS was replaced by MSTAR_MAX_VIDEO_BYTES; "
+            "set MSTAR_MAX_VIDEO_BYTES and unset MSTAR_MAX_VIDEO_PIXELS"
+        )
+    max_video_bytes()
     max_media_files()
     max_audio_seconds()
     if Image.MAX_IMAGE_PIXELS is not None and limit > Image.MAX_IMAGE_PIXELS:
@@ -133,7 +135,7 @@ class RequestMediaBudget:
     # kind: what the refusal calls its files, their unit, the env var
     _LIMITS = {
         "image": ("images", "pixels", "MSTAR_MAX_IMAGE_PIXELS"),
-        "video": ("videos", "pixels", "MSTAR_MAX_VIDEO_PIXELS"),
+        "video": ("videos", "bytes", "MSTAR_MAX_VIDEO_BYTES"),
         "audio": ("audio clips", "seconds", "MSTAR_MAX_AUDIO_SECONDS"),
     }
 
@@ -143,7 +145,7 @@ class RequestMediaBudget:
             raise ValueError(
                 f"the request attaches {num_files} media files; the limit is {limit} (MSTAR_MAX_MEDIA_FILES)"
             )
-        self.limits = {"image": max_image_pixels(), "video": max_video_pixels(), "audio": max_audio_seconds()}
+        self.limits = {"image": max_image_pixels(), "video": max_video_bytes(), "audio": max_audio_seconds()}
         self.used = dict.fromkeys(self.limits, 0)
         # one entry per file being loaded: files of a request may load at once
         self._loading: list[dict[str, float]] = []
@@ -623,23 +625,29 @@ def probe_video(filepath: str) -> tuple[int, float, int, int] | None:
     return None
 
 
+def _validate_bytes_per_pixel(bytes_per_pixel: int) -> int:
+    if isinstance(bytes_per_pixel, bool) or not isinstance(bytes_per_pixel, int) or bytes_per_pixel <= 0:
+        raise ValueError("bytes_per_pixel must be a positive integer")
+    return bytes_per_pixel
+
+
 class VideoBudget:
-    """Counts decoded frames against ``max_video_pixels()``, so a loader stops
-    before it holds more than the cap whatever the container claims.
+    """Count decoded frame bytes, including copies the loader holds together.
 
-    A frame counts as at least ``MIN_FRAME_PIXELS``: each decoded frame costs
-    about 2 KB of tensor and frame objects whatever its size, so a clip of
-    millions of 2x2 frames would otherwise pass the cap at hundreds of GB."""
+    RGB costs 3 bytes per pixel as uint8, or 15 with a float32 copy.
+    Charge at least ``MIN_FRAME_BYTES`` for the per-frame overhead of tiny frames."""
 
-    def __init__(self) -> None:
-        self.limit = max_video_pixels()
-        self.pixels = 0
+    def __init__(self, bytes_per_pixel: int = 3) -> None:
+        self.bytes_per_pixel = _validate_bytes_per_pixel(bytes_per_pixel)
+        self.limit = max_video_bytes()
+        self.bytes = 0
 
-    def add(self, height: int, width: int, frames: int = 1) -> None:
-        self.pixels += max(int(height) * int(width), MIN_FRAME_PIXELS) * int(frames)
-        if self.pixels > self.limit:
+    def add(self, height: int, width: int, frames: int = 1, *, bytes_per_pixel: int | None = None) -> None:
+        bpp = self.bytes_per_pixel if bytes_per_pixel is None else _validate_bytes_per_pixel(bytes_per_pixel)
+        self.bytes += max(int(height) * int(width) * bpp, MIN_FRAME_BYTES) * int(frames)
+        if self.bytes > self.limit:
             raise ValueError(
-                f"video decodes to more than {self.limit} pixels; send a shorter "
-                "or smaller clip (the limit is MSTAR_MAX_VIDEO_PIXELS)"
+                f"video decodes to more than {self.limit} bytes. Send a shorter "
+                "or smaller clip (the limit is MSTAR_MAX_VIDEO_BYTES)"
             )
-        _charge_request("video", self.pixels)
+        _charge_request("video", self.bytes)
