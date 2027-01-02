@@ -13,7 +13,15 @@ import torch
 import torch._inductor.config as inductor_config
 
 from mstar import platforms
-from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
+from mstar.engine.accelerator_graph_config import (
+    AcceleratorGraphConfigType,
+    PiecewiseCaptureShape,
+    PiecewiseConfigType,
+)
+from mstar.engine.accelerator_graph_runner import (
+    AcceleratorGraphRunner,
+    PiecewiseAcceleratorGraphRunner,
+)
 from mstar.engine.engine import Engine
 from mstar.platforms import CpuPlatform, CudaPlatform, Platform, RocmPlatform, XpuPlatform
 from mstar.platforms.compile import with_inductor_overrides
@@ -247,7 +255,7 @@ def test_rocm_keeps_small_buckets_gemms_on_aten(num_tokens, aten_only):
 
 
 def test_cuda_keeps_inductors_defaults():
-    assert all(CudaPlatform().inductor_overrides(n) == {} for n in (1, 32, 1024, None))
+    assert all(CudaPlatform().inductor_overrides(n) == {} for n in (1, 16, 32, 64, 1024, None))
 
 
 def test_overrides_hold_inside_the_call_only(on_platform):
@@ -319,13 +327,23 @@ class _GraphRunner:
         self._compiled_forwards = {}
 
 
-def _bucket(num_tokens: int):
+def _bucket(num_tokens: int, bs: int | None = None, *, packed: bool = False):
+    cfg_type = (
+        AcceleratorGraphConfigType.FLASH_INFER_PACKED
+        if packed
+        else AcceleratorGraphConfigType.BASIC_BATCHED
+    )
     return SimpleNamespace(
         config=SimpleNamespace(
-            compile=True, compile_mode=None, inductor_options=None, capture_forward_method="forward_batched",
+            compile=True,
+            compile_mode=None,
+            inductor_options=None,
+            capture_forward_method="forward_batched",
+            get_config_type=lambda t=cfg_type: t,
         ),
         config_idx=0,
         num_tokens=num_tokens,
+        bs=num_tokens if bs is None else bs,
     )
 
 
@@ -343,10 +361,49 @@ def test_each_capture_runs_under_its_buckets_overrides(on_platform, fake_compile
     runner = _GraphRunner()
     large = runner._forward_for(_bucket(64))
     small = runner._forward_for(_bucket(16))
+    packed = runner._forward_for(_bucket(1, packed=True))
     assert large is runner._compiled_forwards[0]
     assert small()[0] == "ATEN"
-    assert platform.queries == [64, 16]
+    assert packed is runner._compiled_forwards[0]
+    assert platform.calls == [(64, 64, False), (16, 16, False), (1, 1, True)]
     assert len(fake_compile) == 1, "buckets share one compiled forward"
+
+
+def test_piecewise_runner_passes_rows_and_packed_flag_to_inductor_overrides(on_platform, fake_compile):
+    platform = on_platform(_SmallGemmsOnAten())
+
+    class _PiecewiseStub:
+        _warmed = PiecewiseAcceleratorGraphRunner._warmed
+
+        def __init__(self, cfg_type: PiecewiseConfigType):
+            self._refused = set()
+            self._dummy_rows = SimpleNamespace(ensure=lambda key, n: list(range(n)), reset=lambda rids: None)
+            self._dummy_key = lambda shape, slot: (shape.bs, shape.total_tokens, slot)
+            self._config = SimpleNamespace(
+                compile=True,
+                compile_mode=None,
+                capture_fn=lambda call: call,
+                make_static_inputs=lambda shape: {},
+                get_config_type=lambda: cfg_type,
+            )
+            self._declare = lambda *a, **k: None
+            self._bucket = lambda shape: (shape.bs, shape.total_tokens)
+            self._call_inputs = lambda static_inputs, dummy_rids, step: static_inputs
+            self._plan = lambda step, shape: None
+            self._graph_backend = SimpleNamespace(synchronize=lambda: None)
+            self._normalize_output = lambda out: out
+            self._device = torch.device("cpu")
+            self._autocast_dtype = None
+
+    with _PiecewiseStub(PiecewiseConfigType.BATCHED)._warmed(
+        PiecewiseCaptureShape(bs=64, seq_lens=[1] * 64, total_tokens=64), slot=0, forwards=0,
+    ):
+        pass
+    with _PiecewiseStub(PiecewiseConfigType.PACKED)._warmed(
+        PiecewiseCaptureShape(bs=1, seq_lens=[1], total_tokens=1), slot=0, forwards=0,
+    ):
+        pass
+    assert platform.calls == [(64, 64, False), (1, 1, True)]
 
 
 @pytest.mark.parametrize("overrides", [False, True])
