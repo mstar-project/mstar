@@ -55,7 +55,8 @@ def template_messages(messages, developer: str = "system") -> list[dict]:
     """The messages as the templates read them: no null fields (GLM-5.2's
     template prints ``None``), ``developer`` turns in the role ``developer``
     names (GLM's templates have no such role; Inkling's prompt reads a
-    developer turn's tools), and a call's ``arguments`` checked. Arguments a
+    developer turn's tools), an assistant's refusal part as text (no template
+    reads one), and a call's ``arguments`` checked. Arguments a
     client sends as a JSON string stay that text: the prompt's renderer reads
     it (``multimodal.glm_messages``), the same for both frontends."""
     out = []
@@ -67,6 +68,10 @@ def template_messages(messages, developer: str = "system") -> list[dict]:
             raise ValueError(f"role {msg.get('role')!r} is not supported; use system, user, assistant or tool")
         if msg["role"] == "developer":
             msg["role"] = developer
+        if msg["role"] == "assistant" and isinstance(msg.get("content"), list):
+            # an empty one is no text, as in flatten_messages
+            msg["content"] = [{"type": "text", "text": p["refusal"]} if p.get("type") == "refusal" else p
+                              for p in msg["content"] if p.get("type") != "refusal" or p.get("refusal")]
         if msg.get("tool_calls"):
             msg["tool_calls"] = [_call_for_template(c) for c in msg["tool_calls"]]
         out.append(msg)

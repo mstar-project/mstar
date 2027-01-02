@@ -29,6 +29,7 @@ import logging
 import re
 import ssl
 import urllib.error
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -172,13 +173,14 @@ def flatten_messages(
                 continue
             for part in content:
                 if not isinstance(part, dict):
-                    continue
+                    raise ValueError("a content part must be an object")
                 ptype = part.get("type")
-                if ptype == "text":
-                    if part.get("text") is not None and not isinstance(part["text"], str):
-                        raise ValueError("a text part needs a string")
-                    if part.get("text"):
-                        add_text(part["text"], role)
+                # an assistant's refusal, sent back as OpenAI returned it, is read as its text
+                if ptype == "text" or (ptype == "refusal" and role == "assistant"):
+                    if part.get(ptype) is not None and not isinstance(part[ptype], str):
+                        raise ValueError(f"a {ptype} part needs a string")
+                    if part.get(ptype):
+                        add_text(part[ptype], role)
                 elif ptype in ("image_url", "video_url", "audio_url"):  # video and audio are extensions
                     url = _media_string(part, ptype, "url", "a URL string")
                     mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
@@ -191,6 +193,10 @@ def flatten_messages(
                         raise ValueError("input_audio's format must be a string")
                     mod, path = media_io.save_base64(data, "wav" if fmt is None else fmt, "audio", upload_dir)
                     add_file(mod, path)
+                else:  # dropped, the model would answer as if nothing was sent
+                    raise ValueError(
+                        "a content part's type must be text, image_url, video_url, audio_url or input_audio"
+                    )
     except BaseException:
         # A refused chat is never submitted, so no deferred cleanup covers
         # the attachments saved before the refusal.
@@ -201,6 +207,25 @@ def flatten_messages(
     text_parts = [p.text for p in parts if p.modality == "text"]
     text = "\n".join(text_parts) if text_parts else None
     return text, file_paths, [p.modality for p in parts], parts
+
+
+def _checked_messages(messages: list, prompt_reads: Callable[[str, dict], bool]) -> list:
+    """``messages`` as `flatten_messages` checks them for a model whose prompt reads them itself: a tool turn, which it
+    refuses, as user text, and without the parts ``prompt_reads`` (role, part) says only that prompt reads."""
+    return [m.model_copy(update={
+        "role": "user" if m.role == "tool" else m.role,
+        "content": [p for p in m.content if not prompt_reads(m.role, p)] if isinstance(m.content, list) else m.content,
+    }) for m in messages]
+
+
+def _glm_prompt_reads(role: str, part: dict) -> bool:
+    """A tool result only GLM's templates read: a tool search's references, or one of several calls' outputs."""
+    return role == "tool" and (part.get("type") == "tool_reference" or "output" in part)
+
+
+def _inkling_prompt_reads(role: str, part: dict) -> bool:
+    """A part only Inkling's prompt reads (`inkling2.prompt`)."""
+    return part.get("type") in (None, "input_text", "thinking", "tool_error")
 
 
 def _passthrough(req) -> dict:
@@ -1904,11 +1929,8 @@ class GlmChatAdapter(TextChatAdapter):
     ) -> SubmitArgs:
         # the served model's, which names a limit (check_model)
         glm_chat.check_counts(req.messages, (req.model_extra or {}).get("tools"), limits.max_items)
-        # flatten_messages refuses a tool turn; the template takes each turn's role
-        # from template_messages below, so the base checks read a tool result as user text
-        checked = req.model_copy(update={"messages": [
-            m.model_copy(update={"role": "user"}) if m.role == "tool" else m for m in req.messages
-        ]})
+        # the template takes each turn from template_messages below, so the base checks read a copy
+        checked = req.model_copy(update={"messages": _checked_messages(req.messages, _glm_prompt_reads)})
         args = super().chat_to_request(checked, upload_dir, limits)
         mk = args.model_kwargs
         tools, template_kwargs, forced = self._options(mk)
@@ -2019,11 +2041,8 @@ class InklingChatAdapter(TextChatAdapter):
     def chat_to_request(
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
     ) -> SubmitArgs:
-        # flatten_messages refuses a tool turn; the prompt takes each turn's role from the messages below, so
-        # the base checks read a tool result as user text
-        checked = req.model_copy(update={"messages": [
-            m.model_copy(update={"role": "user"}) if m.role == "tool" else m for m in req.messages
-        ]})
+        # the prompt takes each turn from the messages below, so the base checks read a copy
+        checked = req.model_copy(update={"messages": _checked_messages(req.messages, _inkling_prompt_reads)})
         images = limits is not None and limits.images
         args = self._llm_chat(checked, upload_dir, images=images)
         try:

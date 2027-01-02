@@ -62,6 +62,28 @@ def test_a_chat_request_keeps_each_message_role(tmp_path):
     ], "a ChatMessage's role was dropped, so the chat reaches the model as one user turn"
 
 
+@pytest.mark.parametrize("part", [
+    "hello", None, {}, {"type": None}, {"type": "file", "file": {"file_id": "f"}}, {"type": "input_image"},
+    {"type": "refusal", "refusal": "No."},  # an assistant's only
+])
+def test_a_part_of_an_unknown_type_is_refused(tmp_path, part):
+    """It was dropped, so the model answered as if nothing was sent."""
+    url = "data:image/png;base64," + base64.b64encode(b"\x89PNG").decode()
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": url}}, part,
+    ]}]
+    with pytest.raises(ValueError, match="content part"):
+        adapters.flatten_messages(messages, tmp_path)
+    assert not list(tmp_path.iterdir()), "the refused chat's image was left on disk"
+
+
+def test_an_assistant_refusal_is_read_as_its_text(tmp_path):
+    messages = [{"role": "assistant", "content": [{"type": "refusal", "refusal": "No."}]}]
+    text, _, _, parts = adapters.flatten_messages(messages, tmp_path)
+    assert text == "No."
+    assert [(p.role, p.text) for p in parts] == [("assistant", "No.")]
+
+
 def test_qwen3_chat_audio_and_sampling(tmp_path):
     req = ChatCompletionRequest(
         model="qwen3_omni",

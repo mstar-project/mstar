@@ -45,16 +45,17 @@ pub fn flatten_messages(
         for part in content {
             let obj = match part.as_object() {
                 Some(o) => o,
-                None => continue,
+                None => return Err("a content part must be an object".to_string()),
             };
             let ptype = obj.get("type").and_then(Value::as_str).unwrap_or("");
             match ptype {
-                "text" => {
-                    if let Some(val) = obj.get("text") {
+                // an assistant's refusal, sent back as OpenAI returned it, is read as its text
+                "text" | "refusal" if ptype == "text" || role == "assistant" => {
+                    if let Some(val) = obj.get(ptype) {
                         if !val.is_null() {
                             let t = val
                                 .as_str()
-                                .ok_or_else(|| "a text part needs a string".to_string())?;
+                                .ok_or_else(|| format!("a {ptype} part needs a string"))?;
                             if !t.is_empty() {
                                 add_text(&mut parts, t, role);
                             }
@@ -79,7 +80,13 @@ pub fn flatten_messages(
                     let (m, p) = media::save_base64(data, fmt, "audio", upload_dir)?;
                     add_file(&mut parts, &mut saved.paths, m, p);
                 }
-                _ => {}
+                // dropped, the model would answer as if nothing was sent
+                _ => {
+                    return Err(
+                        "a content part's type must be text, image_url, video_url, audio_url or input_audio"
+                            .to_string(),
+                    )
+                }
             }
         }
     }
@@ -88,6 +95,26 @@ pub fn flatten_messages(
     let text = if texts.is_empty() { None } else { Some(texts.join("\n")) };
     let input_modalities = parts.iter().map(|p| p.modality.clone()).collect();
     Ok((text, saved.keep(), input_modalities, parts))
+}
+
+/// `req` as [`flatten_messages`] checks it for a model whose prompt reads the messages
+/// itself: a tool turn, which it refuses, as user text, and without the parts
+/// `prompt_reads` (role, part) says only that prompt reads (`_checked_messages` in
+/// `api_server/openai/adapters.py`).
+pub(super) fn checked_request(
+    req: &ChatCompletionRequest,
+    prompt_reads: fn(&str, &Value) -> bool,
+) -> ChatCompletionRequest {
+    let mut checked = req.clone();
+    for m in &mut checked.messages {
+        if let Some(Content::Parts(parts)) = &mut m.content {
+            parts.retain(|p| !prompt_reads(&m.role, p));
+        }
+        if m.role == "tool" {
+            m.role = "user".to_string();
+        }
+    }
+    checked
 }
 
 pub(super) fn add_file(
