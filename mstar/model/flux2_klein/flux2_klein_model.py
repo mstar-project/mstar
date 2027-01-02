@@ -318,7 +318,7 @@ class Flux2KleinModel(Model):
 
     def max_input_files(self) -> dict[str, int]:
         # refused before the data worker decodes anything; process_prompt reads only images
-        return {"image": self.config.max_ref_images, "audio": 0, "video": 0}
+        return {"image": self.config.max_ref_images}
 
     def process_prompt(
         self, prompt: str | None, input_modalities: list[str], output_modalities: list[str],

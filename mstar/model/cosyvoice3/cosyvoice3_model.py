@@ -601,6 +601,9 @@ class CosyVoice3Model(Model):
     # Prompt processing (API data worker)
     # -----------------------------------------------------------------------
 
+    def max_input_files(self) -> dict[str, int]:
+        return {"audio": 1}
+
     def load_audio(self, filepath: str, device: str) -> TensorAndMetadata:
         """A reference clip as 24 kHz mono float32."""
         audio = ChatterboxModel._decode_audio(filepath).to(device)

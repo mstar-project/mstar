@@ -184,12 +184,15 @@ def _charge_request(kind: str, amount: float) -> None:
         file.budget.charge(file.charges, kind, amount)
 
 
-def check_file_counts(counts: dict[str, int], model_limits: dict[str, int]) -> None:
-    """Refuse more files of a modality than the model takes
-    (:meth:`mstar.model.base.Model.max_input_files`), before any is decoded."""
-    for modality, limit in model_limits.items():
-        count = counts.get(modality, 0)
-        if count > limit:
+def check_file_counts(counts: dict[str, int], model_limits: dict[str, int | None]) -> None:
+    """Check the model's file limits before decoding. Unlisted modalities
+    have a limit of ``0``. A limit of ``None`` leaves the file count subject
+    only to ``MSTAR_MAX_MEDIA_FILES``."""
+    for modality, count in counts.items():
+        if count <= 0:
+            continue
+        limit = model_limits.get(modality, 0)
+        if limit is not None and count > limit:
             raise ValueError(
                 f"the request attaches {count} {modality} files; this model takes at most {limit}"
             )

@@ -144,6 +144,9 @@ def test_a_refused_request_s_uploads_are_gone_before_its_error(tmp_path):
 class _BaseLoaders(StubModel):
     """``Model``'s own loaders, for the models that don't override them."""
 
+    def max_input_files(self):
+        return {"image": None, "audio": None, "video": None}
+
 
 def _bare(module, cls, **attrs):
     model = object.__new__(getattr(importlib.import_module(f"mstar.model.{module}"), cls))

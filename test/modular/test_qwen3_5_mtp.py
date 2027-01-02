@@ -150,7 +150,7 @@ def test_a_drafting_node_of_a_checkpoint_with_a_tower_has_none(tmp_path, monkeyp
     assert _lora_root_problems(model) == [] and state_declaration_problems(model) == []
     # a request with an image gets a 400: the data worker refuses its files before decoding them, and the intake
     # refuses the part
-    assert model.max_input_files() == ({"audio": 0} if towers else {"image": 0, "audio": 0, "video": 0})
+    assert model.max_input_files() == ({"image": None, "video": None} if towers else {})
     if k:
         with pytest.raises(ValueError, match="has no image path; text only"):
             model.intake("What is in this image?", ["text", "image"], {"image_inputs": [torch.zeros(3, 32, 32)]})

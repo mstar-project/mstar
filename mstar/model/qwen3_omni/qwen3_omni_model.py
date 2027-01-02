@@ -924,6 +924,9 @@ class Qwen3OmniModel(Model):
     # Model ABC: prompt processing
     # -----------------------------------------------------------------------
 
+    def max_input_files(self) -> dict[str, int | None]:
+        return {"image": None, "audio": None, "video": None}
+
     def load_video(
         self, filepath: str, device: str
     ) -> TensorAndMetadata:

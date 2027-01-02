@@ -513,13 +513,13 @@ def test_vision_is_opt_in():
     for variant in ("full", "reduced"):
         model = Glm5NextModel("x", config_variant=variant, kda_conv_dtype=torch.float32)
         assert model.vision_config is None and set(model.get_graph_walk_graphs()) == {"prefill", "decode"}
-        assert model.max_input_files() == {"image": 0, "audio": 0, "video": 0}
+        assert model.max_input_files() == {}
         assert all(array.nodes == {"LLM"} for array in model.declare_state())
     with pytest.raises(ValueError, match="vision must be true or false"):
         Glm5NextModel("x", config_variant="reduced", vision="yes")
     on = _model()
     assert set(on.get_graph_walk_graphs()) == {"prefill", VISION_WALK, "decode"}
-    assert on.max_input_files() == {"audio": 0}
+    assert on.max_input_files() == {"image": None, "video": None}
     assert [array.name for array in on.declare_state() if array.nodes == {"vision_encoder"}] == [VISION_TOKENS]
 
 

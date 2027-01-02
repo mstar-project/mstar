@@ -607,6 +607,9 @@ class VJepa2Model(Model):
     # Model ABC: I/O
     # ------------------------------------------------------------------
 
+    def max_input_files(self) -> dict[str, int | None]:
+        return {"video": 1}
+
     def load_video(self, filepath: str, device: str) -> TensorAndMetadata:
         """Read the video's header, choose the ``frames_per_clip`` sample indices and read the
         file's bytes; decode nothing.

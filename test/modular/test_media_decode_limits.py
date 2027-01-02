@@ -178,7 +178,7 @@ def test_refused_image_reaches_the_client_as_a_400(tmp_path, no_decode):
     wt.device = "cpu"
     wt._keyed_labels = {}
     wt._live_requests = {}
-    wt.model = make_model()
+    wt.model = make_model(max_input_files=lambda: {"image": None})
     request = PreprocessInput(
         request_id="r1", text="describe it", file_paths={"image": [path]},
         input_modalities=["image", "text"], output_modalities=["text"], model_kwargs={},
@@ -755,7 +755,7 @@ def test_images_in_one_request_share_the_image_limit(tmp_path, decoded):
     """Eight 9000x9000 images each fit the default limit; together they are
     refused at the second, before it is decoded."""
     paths = [_png(tmp_path / f"copy{i}.png", 9_000, 9_000, rows=0) for i in range(8)]
-    wt = _preprocess_thread(make_model())
+    wt = _preprocess_thread(make_model(max_input_files=lambda: {"image": None}))
     with pytest.raises(ValueError, match="images decode to more than .* together") as info:
         wt._process_input(_image_request(paths))
     assert decoded == paths[:1]
@@ -776,7 +776,9 @@ def test_images_up_to_the_limit_together_all_load(tmp_path, decoded, monkeypatch
 def test_too_many_files_are_refused_before_any_is_loaded(tmp_path, monkeypatch):
     monkeypatch.setenv("MSTAR_MAX_MEDIA_FILES", "2")
     loaded = []
-    wt = _preprocess_thread(make_model(load_image=lambda p, device: loaded.append(p)))
+    wt = _preprocess_thread(make_model(
+        max_input_files=lambda: {"image": None}, load_image=lambda p, device: loaded.append(p),
+    ))
     paths = [_png(tmp_path / f"img{i}.png", 8, 8) for i in range(3)]
     with pytest.raises(ValueError, match="attaches 3 media files; the limit is 2"):
         wt._process_input(_image_request(paths))

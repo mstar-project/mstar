@@ -162,6 +162,9 @@ class OmnilingualASRModel(Model):
 
     # -- request preprocessing (API data worker) -----------------------------
 
+    def max_input_files(self) -> dict[str, int]:
+        return {"audio": 1}
+
     def load_audio(self, filepath: str, device: str) -> TensorAndMetadata:
         """The upload as a 16 kHz mono waveform, resampled and downmixed the way
         the reference does it (the default loader resamples with FFmpeg)."""

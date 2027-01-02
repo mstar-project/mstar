@@ -1200,11 +1200,11 @@ class Model(ABC):
         deployment whose ``resources: lora: adapters:`` block does not serve them all."""
         return frozenset()
 
-    def max_input_files(self) -> dict[str, int]:
-        """Most files of each input modality one request may attach, e.g.
-        ``{"audio": 1}``. The data worker refuses a request over it before
-        decoding any file; a modality left out is held only to
-        ``MSTAR_MAX_MEDIA_FILES``."""
+    def max_input_files(self) -> dict[str, int | None]:
+        """Return file limits by modality. The data worker refuses unlisted
+        modalities before decoding, so ``{}`` refuses all uploads.
+        An integer caps that modality's file count. ``None`` sets no
+        per-model cap beyond ``MSTAR_MAX_MEDIA_FILES``."""
         return {}
 
     def process_stream_chunk(self, chunk: ClientChunk) -> NameToTensorList:
