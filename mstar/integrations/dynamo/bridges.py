@@ -187,6 +187,20 @@ class _BadRequestError(*_PUBLIC_400_BASES):
     included, reaches the client as a generic message.
     """
 
+    status_code = code = 400
+
+
+class _EngineRefusalError(Exception):
+    """Dynamo reads both ``code`` and ``message`` to preserve HTTP status codes
+    404, 409, 413, 429 and 503. It substitutes its own status text for non-400
+    codes and passes through custom text only for 400 (``_BadRequestError``).
+    """
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = self.code = status_code
+        self.message = message
+
 
 @contextlib.contextmanager
 def _refused_as_bad_request(statuses: tuple[int, ...] = (400,)):
@@ -214,13 +228,15 @@ def _refused_as_bad_request(statuses: tuple[int, ...] = (400,)):
 
 
 def _error_chunk_error(chunk: ResultChunk) -> Exception:
-    """The exception for an engine's error chunk. One with status 400 is a refusal
-    the server made on purpose (a prompt too long, input preprocessing refused):
-    its text, with server paths scrubbed, reaches the client as on the native routes.
-    Any other status is a server failure, whose text Dynamo keeps from the client."""
+    """Only 4xx and 503 are intentional refusals. Keep other failures private."""
     text = chunk.data.decode("utf-8", "replace")
-    if (chunk.metadata or {}).get("status") == 400:
-        return _BadRequestError(scrub_paths(text))
+    metadata = getattr(chunk, "metadata", None)
+    status = metadata.get("status") if isinstance(metadata, dict) else None
+    if isinstance(status, int):
+        if status == 400:
+            return _BadRequestError(scrub_paths(text))
+        if 400 < status < 500 or status == 503:
+            return _EngineRefusalError(status, scrub_paths(text))
     return RuntimeError(text)
 
 
@@ -838,11 +854,10 @@ class RealtimeBridge:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — engine failures travel in-band
-            # a refusal (one submit_request raised, or an engine's 400) is the
-            # client's, as the native realtime route labels it; anything else the server's
-            if isinstance(exc, _BadRequestError):
+            if isinstance(exc, (_BadRequestError, _EngineRefusalError)):
                 logger.info("realtime turn %s refused: %s", turn.response_id, exc)
-                kind, message = "invalid_request_error", str(exc)
+                kind = "invalid_request_error" if exc.status_code < 500 else "server_error"
+                message = str(exc)
             else:
                 logger.exception("realtime turn %s failed", turn.response_id)
                 kind, message = "server_error", "generation failed"

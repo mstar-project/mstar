@@ -21,6 +21,8 @@ from mstar.integrations.dynamo.bridges import (
     TensorBridge,
     _BadRequestError,
     _clean,
+    _EngineRefusalError,
+    _error_chunk_error,
     _image_body,
     _speech_body,
     _video_body,
@@ -774,35 +776,63 @@ def _error_chunk(text, status):
 
 _CHAT = ("qwen3_omni", lambda b: asyncio.run(_drain(b.generate(
     {"messages": [{"role": "user", "content": "hi"}], "model": "q3o"}, _Ctx()))))
+_IMAGES = ("bagel", lambda b: asyncio.run(b._images({"prompt": "a cat", "model": "bagel"}, _Ctx())))
 _SPEECH = ("orpheus", lambda b: asyncio.run(b._speech({"input": "hi", "model": "orpheus"}, _Ctx())))
 _VIDEOS = ("ltx2_5", lambda b: asyncio.run(_drain(b.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx()))))
 
 
-@pytest.mark.parametrize("model,run", [_CHAT, _SPEECH, _VIDEOS], ids=["chat", "speech", "videos"])
-def test_an_engine_s_400_error_chunk_is_a_refusal_with_its_text(tmp_path, model, run):
-    """The data worker answers a prompt too long, or input its preprocessing refused,
-    with an error chunk of status 400 whose text is meant for the client."""
-    message = "Prompt too long: 9000 tokens exceeds max_seq_len 8192"
-    server = _FakeRealtimeServer([_error_chunk(message, 400)], tmp_path)
-    with pytest.raises(_BadRequestError) as refused:
-        run(RequestBridge(server, ADAPTER_REGISTRY[model], model))
-    assert str(refused.value) == message
+@pytest.mark.parametrize("status", [400, 404, 409, 413, 429, 499, 503])
+def test_an_engine_refusal_keeps_its_status_and_scrubbed_text(status):
+    exc = _error_chunk_error(_error_chunk("cannot read /srv/mstar/frame.png", status))
+    assert isinstance(exc, _BadRequestError) == (status == 400)
+    assert not isinstance(exc, RuntimeError)
+    assert exc.status_code == exc.code == status
+    assert str(exc) == "cannot read frame.png"
+    if status != 400:
+        assert exc.message == "cannot read frame.png"
 
 
-@pytest.mark.parametrize("model,run", [_CHAT, _SPEECH, _VIDEOS], ids=["chat", "speech", "videos"])
-@pytest.mark.parametrize("metadata", [{"status": 500}, {}], ids=["500", "no-status"])
-def test_an_engine_s_other_error_chunks_stay_private(tmp_path, model, run, metadata):
-    chunk = SimpleNamespace(modality="error", data=b"internal error (error id abc)", metadata=metadata)
-    server = _FakeRealtimeServer([chunk], tmp_path)
-    with pytest.raises(RuntimeError):
-        run(RequestBridge(server, ADAPTER_REGISTRY[model], model))
+@pytest.mark.parametrize("metadata", [
+    {}, None, {"status": None}, {"status": True}, {"status": "413"}, {"status": 400.0},
+    {"status": 399}, {"status": 500}, {"status": 502}, {"status": 504},
+])
+def test_an_engine_s_other_error_chunks_stay_private(metadata):
+    chunk = SimpleNamespace(modality="error", data=b"internal /srv/mstar/error", metadata=metadata)
+    exc = _error_chunk_error(chunk)
+    assert type(exc) is RuntimeError
+    assert str(exc) == "internal /srv/mstar/error"
+    assert not hasattr(exc, "status_code") and not hasattr(exc, "code")
 
 
-def test_a_tensor_request_s_400_error_chunk_is_a_refusal(tmp_path):
-    server = _FakeRealtimeServer([_error_chunk("state has 3 values; expected 8", 400)], tmp_path)
-    with pytest.raises(_BadRequestError) as refused:
-        _run_tensor(server, _pi05_request(_pi05_frames()))
-    assert str(refused.value) == "state has 3 values; expected 8"
+def test_an_error_chunk_without_metadata_stays_private():
+    exc = _error_chunk_error(SimpleNamespace(modality="error", data=b"internal error"))
+    assert type(exc) is RuntimeError and str(exc) == "internal error"
+
+
+def _request_route(model, run):
+    return lambda server: run(RequestBridge(server, ADAPTER_REGISTRY[model], model))
+
+
+@pytest.mark.parametrize("run", [
+    _request_route(*_CHAT), _request_route(*_IMAGES), _request_route(*_SPEECH), _request_route(*_VIDEOS),
+    lambda server: _run_tensor(server, _pi05_request(_pi05_frames())),
+], ids=["chat", "images", "speech", "videos", "tensor"])
+@pytest.mark.parametrize("status,error", [
+    (400, _BadRequestError), (413, _EngineRefusalError), (503, _EngineRefusalError),
+    (500, RuntimeError), (None, RuntimeError),
+])
+def test_an_engine_error_chunk_after_submit(tmp_path, run, status, error):
+    server = _FakeRealtimeServer([_error_chunk("cannot read /srv/mstar/frame.png", status)], tmp_path)
+    with pytest.raises(error) as failed:
+        run(server)
+    assert server.aborted
+    if error is RuntimeError:
+        assert str(failed.value) == "cannot read /srv/mstar/frame.png"
+    else:
+        assert failed.value.status_code == failed.value.code == status
+        assert str(failed.value) == "cannot read frame.png"
+        if error is _EngineRefusalError:
+            assert failed.value.message == "cannot read frame.png"
 
 
 def test_a_type_error_before_submit_is_a_refusal_too(tmp_path, caplog):
@@ -845,12 +875,15 @@ _ONE_TURN = [
     "status,kind,message",
     [
         (400, "invalid_request_error", "bad input at foo.wav"),
+        (413, "invalid_request_error", "bad input at foo.wav"),
+        (503, "server_error", "bad input at foo.wav"),
         (500, "server_error", "generation failed"),
+        (None, "server_error", "generation failed"),
     ],
-    ids=["400", "500"],
+    ids=["400", "413", "503", "500", "no-status"],
 )
 def test_a_realtime_turn_s_error_is_labeled_by_whose_it_is(tmp_path, status, kind, message):
-    """A 400 keeps its scrubbed refusal text; a server error hides internal text."""
+    """Refusals keep their scrubbed text. Unexpected failures hide internal text."""
     server = _FakeRealtimeServer([_error_chunk("bad input at /srv/mstar/foo.wav", status)], tmp_path)
     out = _run_connection(server, _ONE_TURN)
     (error,) = [e for e in out if e["type"] == "error"]

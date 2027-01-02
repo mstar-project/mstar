@@ -127,15 +127,15 @@ def test_a_bridge_refusal_is_dynamo_s_invalid_argument():
 
 
 def test_refusal_crosses_dynamo_wire_as_invalid_argument(tmp_path):
-    """A real in-process Dynamo endpoint round-trip: ``_BadRequestError`` crosses the
-    Rust runtime as ``InvalidArgument`` (both unary and mid-stream), while a server
-    ``RuntimeError`` does not."""
+    """``_BadRequestError`` crosses the Dynamo wire as ``InvalidArgument`` (both
+    unary and mid-stream), while a server ``RuntimeError`` does not. A 503
+    ``_EngineRefusalError`` crosses as ``Unavailable`` instead of ``Internal``."""
     _needs_dynamo()
     from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
-    from dynamo.llm.exceptions import InvalidArgument
+    from dynamo.llm.exceptions import InvalidArgument, Unavailable
     from dynamo.runtime import DistributedRuntime
 
-    from mstar.integrations.dynamo.bridges import _BadRequestError
+    from mstar.integrations.dynamo.bridges import _BadRequestError, _EngineRefusalError
 
     model_dir = str(_minimal_model_dir(tmp_path))
 
@@ -150,6 +150,8 @@ def test_refusal_crosses_dynamo_wire_as_invalid_argument(tmp_path):
             if mode == "midstream_refuse":
                 yield {"delta": "partial"}
                 raise _BadRequestError("prompt limit exceeded midstream")
+            if mode == "unavailable":
+                raise _EngineRefusalError(503, "engine overloaded")
             raise RuntimeError("internal /srv/mstar boom")
 
         serve_fut = None
@@ -173,6 +175,11 @@ def test_refusal_crosses_dynamo_wire_as_invalid_argument(tmp_path):
                 async for resp in stream:
                     seen.append(resp.data())
             assert seen == [{"delta": "partial"}]
+
+            with pytest.raises(Unavailable):
+                stream = await client.round_robin({"mode": "unavailable"})
+                async for _ in stream:
+                    pass
 
             with pytest.raises(Exception) as exc_info:
                 stream = await client.round_robin({"mode": "server_error"})
