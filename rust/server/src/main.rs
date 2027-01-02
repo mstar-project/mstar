@@ -944,7 +944,8 @@ async fn chat_completions(State(st): State<AppState>, request: Request<Body>) ->
 async fn open_stream(mut base: OutStream) -> Result<OutStream, (u16, String)> {
     match base.next().await {
         Some(Out::Error { status, message, .. }) => Err((status, message)),
-        first => Ok(Box::pin(futures::stream::iter(first).chain(base))),
+        Some(first) => Ok(Box::pin(futures::stream::iter(Some(first)).chain(base))),
+        None => Ok(Box::pin(futures::stream::empty())),
     }
 }
 
@@ -2282,6 +2283,34 @@ mod tests {
     use super::*;
     use mstar_rust::communicator::RawZmqCommunicator;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn open_stream_returns_empty_stream_without_repolling_base() {
+        let mut polled = false;
+        let base = futures::stream::poll_fn(move |_| {
+            assert!(!polled, "polled again after returning None");
+            polled = true;
+            std::task::Poll::Ready(None)
+        });
+        let out = open_stream(Box::pin(base)).await.unwrap();
+        assert!(out.collect::<Vec<_>>().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_stream_returns_err_on_leading_error() {
+        let error = Out::Error { status: 400, message: "bad input".into(), refused: true };
+        let base = futures::stream::iter([error]);
+        assert_eq!(open_stream(Box::pin(base)).await.err(), Some((400, "bad input".into())));
+    }
+
+    #[tokio::test]
+    async fn open_stream_replays_first_item_then_rest() {
+        let items = [1, 2].map(|byte| Out::Chunk(ResultChunk { data: vec![byte], ..Default::default() }));
+        let mut out = open_stream(Box::pin(futures::stream::iter(items))).await.unwrap();
+        assert!(matches!(out.next().await, Some(Out::Chunk(c)) if c.data == [1]));
+        assert!(matches!(out.next().await, Some(Out::Chunk(c)) if c.data == [2]));
+        assert!(out.next().await.is_none());
+    }
 
     fn state(bridge: Option<Arc<Bridge>>) -> AppState {
         AppState {

@@ -71,6 +71,8 @@ A non-streaming response groups outputs by modality, each payload base64-encoded
 
 A streaming response is `application/x-ndjson`: one `{"modality", "data", "metadata"}` object per line as chunks arrive, `data` base64-encoded. A request that fails after its stream has started ends it with one chunk of modality `error` (the HTTP status in `metadata.status`), and nothing follows it.
 
+The server skips empty audio chunks. If you request only `audio` and the model produces no audio bytes, the request fails with status `500`. A request for both `text` and `audio` can return text alone.
+
 <Accordion title="Binary frames for large video payloads">
 A client that sends `Accept: application/vnd.mstar.frames` receives length-framed binary chunks instead, which skips the base64 pass on multi-megabyte `video_frame` payloads. A server without the framing keeps answering NDJSON, so a client parses by the response `Content-Type`.
 </Accordion>
