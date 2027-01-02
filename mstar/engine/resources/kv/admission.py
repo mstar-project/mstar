@@ -748,7 +748,7 @@ class KVAdmission:
 
     def stalled_moves(self, droppable: Callable[[str], bool]) -> StalledMoves:
         """What `make_room` can move. Until this changes, `make_room` gives the same answer for a refusal whose mark
-        hasn't changed."""
+        hasn't changed and whose room hasn't grown."""
         with self._lock:
             host = self._host_room()
             rids = frozenset(rid for rid in self._idle_holders() if self._way_out(rid, host, droppable) is not None)
