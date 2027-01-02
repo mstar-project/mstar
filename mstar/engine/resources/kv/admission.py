@@ -94,11 +94,13 @@ class Admitted:
     # The rest is for `KVAdmission.unreserve` to undo the last reservation.
     # `kept` is what `KVAdmission._kept` held for the request before it.
     # `grown` is the shortage it granted, 0 included, to a request that waited holding its allotment, else None.
+    # `flipped_from` is what the request asked for when the reservation turned it guaranteed, else None.
     asks_again: int
     returning: int | None
     passed: bool
     kept: int
     grown: int | None = None
+    flipped_from: int | None = None
 
 
 @dataclass(slots=True)
@@ -332,23 +334,28 @@ class KVAdmission:
 
     def _admit(self, rid: str, pages: int, *, passing: bool = False) -> bool:
         """Allot ``rid`` the pages it asks for if they fit. ``passing`` is True from `reserve_past`.
-        Rank 0 journals the reservation and any flip to guaranteed. Caller holds the lock."""
+        The queue journals the reservation. Caller holds the lock."""
         room = self.room_for(rid, passing=passing)
         if pages > room:
             return False
         # The host sets room aside for the prompt of a request that can move only there, and `cover_move`
         # grows it page by page. With no room for even that, the request reserves what it grows into.
+        flipped_from = None
         if not self._sets_aside(rid):
-            pages = self.footprint(rid)
+            flipped_from, pages = self.asks[rid], self.footprint(rid)
             self._flip(rid, pages)
-            # the other ranks replay the flip now, since the reservation may follow only several passes later
-            self._tell(MoveKind.GUARANTEE, rid, pages)
             room = self.room_for(rid, passing=passing)
             if pages > room:
+                # it waits as a guaranteed request from here on, so the other ranks have to know now
+                self._announce_flip(rid, pages)
                 return False
         self._reserve(rid, pages, passing)
-        self._tell(MoveKind.RESERVE, rid, pages)
+        self._admitted[rid].flipped_from = flipped_from
         return True
+
+    def _announce_flip(self, rid: str, pages: int) -> None:
+        self._count_guaranteed(rid)
+        self._tell(MoveKind.GUARANTEE, rid, pages)
 
     def _reserve(self, rid: str, pages: int, passed: bool = False) -> None:
         """Allot ``rid`` ``pages``, or grow the allotment it holds by them. The moves still to land for its earmark then
@@ -369,6 +376,18 @@ class KVAdmission:
         if earmark is not None:
             earmark.granted = earmark.pages
 
+    def confirm_reserve(self, rid: str) -> int:
+        """`Resource.confirm_reserve`. Returns the pages the reservation took: ``rid``'s allotment, or what it grew
+        by."""
+        with self._lock:
+            admitted = self._admitted[rid]
+            if admitted.flipped_from is not None:
+                admitted.flipped_from = None
+                self._announce_flip(rid, self.footprint(rid))
+            if self._cpu_pool is not None:
+                self._cpu_pool.free_reserved()
+            return self._pool.allotments[rid].pages if admitted.grown is None else admitted.grown
+
     def allotted_for(self, rid: str) -> int:
         """The pages ``rid``'s allotment was made for, or 0 when it holds none."""
         admitted = self._admitted.get(rid)
@@ -380,7 +399,7 @@ class KVAdmission:
         """`Resource.unreserve`"""
         with self._lock:
             admitted = self._admitted[rid]
-            kept, made = admitted.kept, admitted.grown is None
+            kept = admitted.kept
             if admitted.grown is not None:
                 # it waits holding its allotment again, for the same shortage
                 self.asks[rid] = admitted.grown
@@ -389,12 +408,13 @@ class KVAdmission:
                 self._pool.undo_growth(rid)
             else:
                 self._unreserve(rid)
+                if admitted.flipped_from is not None:
+                    self._pool.classify(rid, guaranteed=False)
+                    self.asks[rid] = admitted.flipped_from
             if kept:
                 self._kept[rid] = kept
             if self._check is not None:
                 self._check()
-            # 1 when the last reservation made the allotment, which `Engine._journal` then cancels
-            self._tell(MoveKind.UNRESERVE, rid, int(made))
 
     def _unreserve(self, rid: str) -> Admitted | None:
         """Take ``rid``'s allotment away, so that it asks again, and return how it was admitted."""
@@ -552,8 +572,10 @@ class KVAdmission:
         self._pool.classify(rid, guaranteed=True)
         if self._cpu_pool is not None:
             self._cpu_pool.unreserve(rid)
-            if self.decides:
-                self._cpu_pool.count_guaranteed(rid)
+
+    def _count_guaranteed(self, rid: str) -> None:
+        if self._cpu_pool is not None and self.decides:
+            self._cpu_pool.count_guaranteed(rid)
 
     def _flip(self, rid: str, pages: int) -> None:
         """Guarantee ``rid``, which waits for room, so that it asks for its footprint of ``pages``."""
@@ -576,6 +598,7 @@ class KVAdmission:
         if undoable:
             return n
         if self._cpu_pool is not None and self._cpu_pool.reserve(rid, held + n):
+            self._cpu_pool.free_reserved()
             return 0
         grows = self._grows(rid)
         short = grows - self._pool.allotments[rid].remaining - self._pool.room()
@@ -596,6 +619,7 @@ class KVAdmission:
     def _guarantee_allotted(self, rid: str, grows: int) -> None:
         """Guarantee ``rid``, which holds an allotment, with every page it ``grows`` into in the allotment."""
         self._guarantee(rid)
+        self._count_guaranteed(rid)
         self._pool.cover(rid, grows)
 
     # Requests that come back
@@ -961,12 +985,14 @@ class KVAdmission:
                         f"{stale} aren't live or hold nothing"
                     )
                 self._mark_victims(Earmark(rid, count, set()), victims)
-            elif kind == MoveKind.RESERVE:
+            elif kind in (MoveKind.RESERVE, MoveKind.RESERVE_PAST):
                 # a request that holds an allotment asks only for the shortage its WAIT set
                 if rid not in self._pool.allotments and (failed := self._ask(rid)) is not None:
                     raise RuntimeError(failed.reason.message)
                 if self._sets_aside(rid):
-                    self._reserve(rid, count)
+                    self._reserve(rid, count, passed=kind == MoveKind.RESERVE_PAST)
+                    if self._cpu_pool is not None:
+                        self._cpu_pool.free_reserved()
                 else:
                     raise RuntimeError(
                         f"KV {self._name}: rank 0 reserved {rid} with host room set aside, and this rank's host has "
@@ -977,12 +1003,6 @@ class KVAdmission:
                 if stale:
                     raise RuntimeError(f"KV {self._name}: rank 0 moves {victims} to the host, and {stale} left here")
                 self._host(rid, victims)
-            elif kind == MoveKind.UNRESERVE:
-                if rid not in self._pool.allotments:
-                    raise RuntimeError(
-                        f"KV {self._name}: rank 0 gave back {rid}'s allotment, which this rank doesn't hold"
-                    )
-                self.unreserve(rid)
             elif kind == MoveKind.GUARANTEE:
                 # Rank 0 journals it only for a request it doesn't guarantee yet: one that asks with no allotment
                 # (`_admit`), or one that holds its allotment (`preempt`).

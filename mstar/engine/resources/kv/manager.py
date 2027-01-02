@@ -336,8 +336,6 @@ class KVManager(AttentionResource):
         # the room.
         self._counts = leads
         self._trails_counts = _DEBUG_ASSERTS and leads and self._world_size > 1
-        # set by the engine on rank 0 of a TP node
-        self.journal: Callable[..., None] | None = None
         # set by the engine on every rank so request-log lines print the wire id, not the worker's handle.
         # Main thread only: the graph runtime releases the GIL inside a call and raises on a second caller meanwhile.
         self.rid_str: Callable[[Any], str] = str
@@ -3085,6 +3083,9 @@ class KVManager(AttentionResource):
     def unreserve(self, rid: str) -> None:
         self.admission.unreserve(rid)
 
+    def confirm_reserve(self, rid: str) -> int:
+        return self.admission.confirm_reserve(rid)
+
     def grew_since(self, mark: RoomMark | PassMark) -> bool:
         return self.admission.grew_since(mark)
 
@@ -3097,7 +3098,6 @@ class KVManager(AttentionResource):
         self.admission.stop_growing(rid)
 
     def replay(self, kind: MoveKind, rid: str | None, count: int, victims: list[str], label: str = "") -> None:
-        """Make rank 0's ``kind`` move on this rank, or raise if the move doesn't fit it."""
         if kind in (MoveKind.TAKE, MoveKind.FILE, MoveKind.FETCH, MoveKind.ARRIVE):
             self._replay_host_copies(kind, rid, label, count)
         else:

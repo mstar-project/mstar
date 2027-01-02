@@ -44,6 +44,12 @@ from mstar.engine.resources.kv.config import (
 from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
+from mstar.engine.resources.recurrent.config import (
+    RecurrentBlockConfig,
+    RecurrentStateConfig,
+    RecurrentStateSpec,
+)
+from mstar.engine.resources.spec import NodeResourceSpec
 from mstar.engine.resources.step import Segment, StepContext
 from mstar.graph.base import GraphEdge, GraphNode, Loop
 from mstar.graph.runtime.base import ColumnarEdgeSpecs, InlineColumn, PostprocessNeed, PostprocessRequest
@@ -369,7 +375,9 @@ class _DummySubmodule(NodeSubmodule):
         return {}
 
 
-def _loaded_rank(rank: int, world_size: int = 2, graph_runtime=None) -> tuple[Engine, KVManager, RidTable]:
+def _loaded_rank(
+    rank: int, world_size: int = 2, *extra: NodeResourceSpec, graph_runtime=None,
+) -> tuple[Engine, KVManager, RidTable]:
     rids = RidTable()
     group = SimpleNamespace(
         rank=rank,
@@ -407,7 +415,7 @@ def _loaded_rank(rank: int, world_size: int = 2, graph_runtime=None) -> tuple[En
     )
     engine.load_model(
         {NODE: _DummySubmodule()},
-        [spec],
+        [spec, *extra],
         parallel_groups,
         torch.device("cpu"),
         transfer_info,
@@ -557,3 +565,16 @@ def test_a_step_admits_while_the_graph_runtime_sends(tmp_path, caplog):
     lines = _lines(caplog)
     assert len(lines) == 1, lines
     assert "KV kv: client-admitted/main matched 0 of its 4 pages" in lines[0], lines[0]
+
+
+def test_rank_0_journals_for_every_resource_of_its_node_and_a_follower_asks_none():
+    """Only the KV pool journaled, so no other rank knew of a slot rank 0 kept back in the recurrent pool."""
+    blocks = {"s": RecurrentBlockConfig(shape=(4, 2), dtype=torch.float32, shard_dims=(0,))}
+    state = RecurrentStateSpec("state", {NODE}, RecurrentStateConfig(num_layers=1, blocks=blocks, max_slots=2))
+    (leader, _, _), (follower, _, _) = _loaded_rank(0, 2, state), _loaded_rank(1, 2, state)
+
+    assert leader._resources["state"].journal is not None and follower._resources["state"].journal is None
+
+    slots = follower._resources["state"].num_free_slots
+    waits = [follower._runner.admit_request(rid, NODE, WALK) for rid in range(slots + 1)]
+    assert waits == [None] * (slots + 1), "a follower held back a request rank 0 may run"

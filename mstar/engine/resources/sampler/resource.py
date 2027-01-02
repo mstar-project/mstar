@@ -152,11 +152,9 @@ class SamplerResource(Resource):
         self._sampled_this_step = False
         self._device = device
         self._comm_group = comm_group
-        # Admission decides at one rank only, as in `RecurrentStatePool`: the ranks
-        # of a lockstep instance could otherwise hold a request back on one rank and
-        # run it on another. The in-graph rows are fixed, so they need admission;
-        # above one rank the masters grow and the scatter runs after the replay.
-        self._decides = comm_group is None or comm_group.world_size == 1
+        # The in-graph rows are fixed, so they need admission. Above one rank the
+        # masters grow and the scatter runs after the replay, so no row is asked for.
+        self._one_rank = comm_group is None or comm_group.world_size == 1
         self._cg_buffers: SamplerBuffers | None = None
         self._cg_max_bs = 0
         self._cg_slots = 1
@@ -240,7 +238,7 @@ class SamplerResource(Resource):
             tp_group=self._comm_group,
             vocab_size=self._vocab_size,
             cg_slots=self._cg_slots,
-            ingraph_scatter=self._keep_last_token and sampler_ingraph_scatter() and self._decides,
+            ingraph_scatter=self._keep_last_token and sampler_ingraph_scatter() and self._one_rank,
             loopback_state=self._loopback_state,
             fused_draw=self.fused_draw,
             **self._scalar_options(),

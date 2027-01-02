@@ -18,7 +18,7 @@ from lora_module_helpers import pin_digests  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 
 from mstar.distributed.base import PARALLEL_AXES  # noqa: E402
-from mstar.engine.resources.base import EngineResourceInfo, Residency, Resource  # noqa: E402
+from mstar.engine.resources.base import EngineResourceInfo, MoveKind, Residency, Resource  # noqa: E402
 from mstar.engine.resources.lora import LoraModuleRef, LoraReqConfig, LoraSpec, LoraTarget  # noqa: E402
 from mstar.engine.resources.lora.checkpoint import read_lora_file  # noqa: E402
 from mstar.engine.resources.lora.identity import adapter_digest  # noqa: E402
@@ -155,8 +155,8 @@ def token_slots_of(addr) -> list[int]:
     return slots
 
 
-def lora_runner(*pools: Resource, keys=("lora",)) -> StepRunner:
-    return StepRunner(dict(zip(keys, pools, strict=True)), {"LLM": list(keys), "vision": []})
+def lora_runner(*pools: Resource, keys=("lora",), follows=()) -> StepRunner:
+    return StepRunner(dict(zip(keys, pools, strict=True)), {"LLM": list(keys), "vision": []}, follows=follows)
 
 
 def admitted(runner, rid, node="LLM") -> bool:
@@ -652,8 +652,8 @@ class _Sim:
     """Each step runs every running row plus the waiting rows the runner admits, as the
     micro-scheduler's readiness scan does; running rows end after their length."""
 
-    def __init__(self, pool):
-        self.pool, self.runner, self.t = pool, lora_runner(pool), 0
+    def __init__(self, pool, follows=()):
+        self.pool, self.runner, self.t = pool, lora_runner(pool, follows=follows), 0
         self.running: dict[str, int] = {}
         self.waiting: list[tuple[str, int]] = []
         self.served_at: dict[str, int] = {}
@@ -692,21 +692,20 @@ def test_a_refused_override_leaves_the_spec_as_declared(override):
     assert spec == make_spec({})
 
 
-@pytest.mark.parametrize("decides", [True, False])
-def test_a_cold_adapter_waits_without_refusing_steps_and_is_served_once_the_slot_drains(adapters, decides):
+@pytest.mark.parametrize("follows", [(), ("LLM",)])
+def test_a_cold_adapter_waits_without_refusing_steps_and_is_served_once_the_slot_drains(adapters, follows):
     """A new request on a1 every step keeps the one slot held; one on a2 arrives at step 5.
-    Requests after it wait behind it, so the slot drains for it. Control: a rank that does
-    not decide (a follower's setting) lets a2's row ride in every step, whose admit is
-    refused whole."""
+    Requests after it wait behind it, so the slot drains for it. Control: a rank that follows
+    rank 0 admits nothing itself, so a2's row rides in every step, whose admit is refused whole."""
     _, paths = adapters
-    pool = LoraAdapterPool(make_spec(paths, max_slots=1), "cpu", decides=decides)
-    sim = _Sim(pool)
+    pool = LoraAdapterPool(make_spec(paths, max_slots=1), "cpu")
+    sim = _Sim(pool, follows)
     for t in range(40):
         sim.arrive(f"hot{t}", "a1", 3)
         if t == 5:
             sim.arrive("cold", "a2", 2)
         sim.step()
-    if not decides:
+    if follows:
         assert sim.refused == list(range(5, 40))
         return
     assert sim.refused == []
@@ -729,11 +728,12 @@ def test_admission_holds_back_only_rows_that_need_a_slot_and_only_on_the_leader(
     assert isinstance(run_step(pool, ["r2"]).reason, AllocationFailed)
     runner.remove_request("r1")
     assert runner.admit_waiting(_nothing_published) == [("LLM", "r2")]
-    # a lockstep follower does not decide and keeps no reservations
-    follower = LoraAdapterPool(make_spec(paths, max_slots=1), "cpu", decides=False)
+    # a lockstep follower admits nothing itself and keeps no reservations
+    follower = LoraAdapterPool(make_spec(paths, max_slots=1), "cpu")
     for rid, name in [("r1", "a1"), ("r2", "a2")]:
         ingest(follower, rid, name)
-    assert run_step(follower, ["r1"]).ok and admitted(lora_runner(follower), "r2")
+    assert run_step(follower, ["r1"]).ok and admitted(lora_runner(follower, follows=("LLM",)), "r2")
+    follower.replay(MoveKind.RESERVE, "r2", 0, [])
     assert not follower._reserved
 
 

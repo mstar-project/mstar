@@ -368,7 +368,7 @@ These hooks matter when you write a new resource under `mstar/engine/resources/`
 <AccordionGroup>
 <a id="admission-hooks"></a>
 <Accordion title="Admission">
-Capacity a request holds for its whole life goes through `ask`, `reserve` and `unreserve`. The admission coordinator reserves everything a request needs, or gives back whatever it took. A resource signals when enough capacity has freed up to try again. Capacity held for one step uses `admit` and `rollback_admit`. [Admission coordinator](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/admission.py)
+Capacity a request holds for its whole life goes through `ask`, `reserve` and `unreserve`. The admission coordinator reserves everything a request needs, or gives back whatever it took. `reserve` therefore changes only what `unreserve` can undo, and the rest waits for `confirm_reserve`. A resource signals when enough capacity has freed up to try again. On a node split over several GPUs, only rank 0 makes these calls, and the other ranks repeat each reservation through `take_reserved`. Capacity held for one step uses `admit` and `rollback_admit`. [Admission coordinator](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/admission.py)
 </Accordion>
 
 <a id="routing"></a>

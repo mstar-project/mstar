@@ -9,7 +9,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
-from mstar.engine.resources.base import PublishedInfo, Resource
+from mstar.engine.resources.base import MoveKind, PublishedInfo, Resource
 from mstar.engine.resources.step import FULL_ADMIT_QUEUED, FullAdmitOutcome
 
 logger = logging.getLogger(__name__)
@@ -52,6 +52,9 @@ class Admission:
     in no queue, and `admit_waiting` tries it, oldest first, whenever what it didn't fit has grown. It holds up no
     newer request unless it is the oldest request that has asked a resource it waits for, when that resource's queue
     admits no one, so newer prompts can't keep passing it.
+
+    Rank 0 of a TP node admits for every rank of it. The other ranks ask nothing there, and their resources replay
+    what rank 0 journaled once a request had everything it asked for.
     """
 
     def __init__(self, resources: Mapping[str, Resource], ask_order: Collection[str]) -> None:
@@ -303,6 +306,12 @@ class Admission:
                     self._refused.setdefault(entry.held, set()).add(rid)
                 return None
             taken.append(key)
+        # Journal only once every resource has reserved, since the other ranks can't undo a reservation.
+        for key in taken:
+            resource = self._resources[key]
+            count = resource.confirm_reserve(rid)
+            if resource.journal is not None:
+                resource.journal(MoveKind.RESERVE_PAST if key in passing else MoveKind.RESERVE, rid, count)
         self._leave(rid)
         self._admitted.setdefault(rid, {}).update(entry.nodes)
         return entry.nodes
