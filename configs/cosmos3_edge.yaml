@@ -15,6 +15,9 @@ knobs:
 resources:
   kv:
     max_num_pages: 1024
+  attn:
+    # on an H200, 64 chats decode 3% faster with it than on the CUDA-core kernel, which two query heads per KV head get
+    decode_tensor_cores: true
   # Each windowed stream's VAE decoder cache, held between its windows: 1.33 GiB at 832x480 in bf16. Eight
   # 832x480 streams decode at once (three at 1280x720), and a stream past them waits for one to end.
   decode_cache:
