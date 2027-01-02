@@ -509,9 +509,9 @@ class KVAdmission:
 
     def _growth_room(self) -> int:
         """The pages running requests take next, left free so that the first one to need its page doesn't preempt the
-        request just admitted. One that waits holding pages isn't counted, since it may be moved itself. The oldest
-        request leaves none, since no preemptible request preempts it."""
-        return self._pool.next_pages - sum(self._pool.allotments[rid].next_pages for rid in self._stalled)
+        request just admitted. One of `_idle_holders` isn't counted, since it may be moved itself. The oldest request
+        leaves none, since no preemptible request preempts it."""
+        return self._pool.next_pages - sum(self._pool.allotments[rid].next_pages for rid in self._idle_holders())
 
     def _takes_next(self, rid: str, remaining: int) -> int:
         """The pages ``rid`` takes next past the ``remaining`` ones of its allotment: what one iteration of the loops
@@ -744,14 +744,14 @@ class KVAdmission:
 
     def any_stalled(self) -> bool:
         """Whether `make_room` may have a request to move. Read without the lock."""
-        return self.decides and bool(self._stalled)
+        return self.decides and self._kv.moves and bool(self._idle_holders())
 
     def stalled_moves(self, droppable: Callable[[str], bool]) -> StalledMoves:
         """What `make_room` can move. Until this changes, `make_room` gives the same answer for a refusal whose mark
         hasn't changed."""
         with self._lock:
             host = self._host_room()
-            rids = frozenset(rid for rid in self._stalled if self._way_out(rid, host, droppable) is not None)
+            rids = frozenset(rid for rid in self._idle_holders() if self._way_out(rid, host, droppable) is not None)
             return StalledMoves(rids, host, self._pool.frees(rids))
 
     def make_room(
@@ -774,18 +774,26 @@ class KVAdmission:
             victims = self._choose(pages - room, stalled, droppable)
             return None if victims is None else self._earmark(Earmark(mark.rid, pages, set()), victims)
 
+    def _idle_holders(self) -> set[str]:
+        """The requests that hold an allotment and don't run: those that wait for a shortage, and those on the host."""
+        # `any_stalled` reads both without the lock, so each is copied in one step
+        on_host = () if self._cpu_pool is None else tuple(self._cpu_pool.offloaded)
+        return self._stalled.union(rid for rid in on_host if rid in self._pool.allotments)
+
     def _movers(self, rid: str, newer: Collection[str], older: Collection[str], running: bool) -> list[str]:
-        """The requests whose moves can make room for ``rid``, newest first, and only those that wait holding pages, or
-        an allotment that their reload doesn't fit in, unless ``running``. A preemptible request moves newer ones. A
-        guaranteed one moves older ones too, which may hold what it lent, but none while it asks to be admitted, since
-        its room already counts what they would free."""
+        """The requests whose moves can make room for ``rid``, newest first, and only those `_idle_holders` names unless
+        ``running``. A preemptible request moves newer ones. A guaranteed one moves older ones too, which may hold what
+        it lent, but none while it asks to be admitted, since its room already counts what they would free."""
         if rid not in self._pool.guaranteed:
             movers = list(newer)
         elif rid not in self._pool.allotments:
             return []
         else:
             movers = [*newer, *older]
-        return [other for other in movers if running or other in self._stalled or self._kv.on_host(other)]
+        if running:
+            return movers
+        idle = self._idle_holders()
+        return [other for other in movers if other in idle]
 
     def _choose(
         self, pages_short: int, candidates: Collection[str], droppable: Callable[[str], bool],
@@ -950,15 +958,17 @@ class KVAdmission:
         self._admitted.pop(rid, None)
         self.asks.pop(rid, None)
         self._stalled.discard(rid)
-        # before the caller's part, since the handle is used again even if that raises
+        # before the caller's part, so that these are gone even if it raises
         self._pool.classify(rid, guaranteed=False)
         self._prompts.pop(rid, None)
         self._footprints.pop(rid, None)
-        yield
-        self.settle(rid, self._pool.spare() - room)
-        self._forget_earmark(rid)
-        self._ran_short.pop(rid, None)
-        self._ended.discard(rid)
+        try:
+            yield
+        finally:
+            self.settle(rid, self._pool.spare() - room)
+            self._forget_earmark(rid)
+            self._ran_short.pop(rid, None)
+            self._ended.discard(rid)
 
     # On the other ranks
 

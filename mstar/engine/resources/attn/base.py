@@ -158,9 +158,13 @@ def _rocm_paged_backend(page_size: int | None) -> AttnBackend:
     )
 
 
-def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bool = True) -> dict:
+def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bool | None = None) -> dict:
     """The FlashInfer managers' platform arguments for a spec naming ``backend``
     and ``decode_tensor_cores`` (``AttentionConfig``'s choice of decode kernel).
+
+    Where the spec names no decode kernel, the head shape picks. On an H200 the
+    CUDA-core kernel is usually the faster one with one or two query heads per
+    KV head, and the tensor-core kernel with more.
 
     On ROCm only AMD's FlashInfer build runs. Its ``auto`` can't use an AITER
     kernel at page 128 (it falls back to fa2 after a failed attempt, or gathers
@@ -168,7 +172,10 @@ def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bo
     tensor cores, the faster path on ROCm, for the GQA groups that kernel
     dispatches, whatever the spec asked for.
     """
+    group = kv_config.num_qo_heads // kv_config.num_kv_heads
     if not current_platform.is_rocm():
+        if decode_tensor_cores is None:
+            decode_tensor_cores = group > 2
         return {"backend": backend, "decode_tensor_cores": decode_tensor_cores}
     from mstar.engine.resources.attn import aiter as rocm
 
@@ -179,7 +186,6 @@ def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bo
             f"(amd-flashinfer), which is not importable ({reason}); name backend "
             "'aiter' or 'auto' instead"
         )
-    group = kv_config.num_qo_heads // kv_config.num_kv_heads
     return {
         "backend": "fa2" if backend == "auto" else backend,
         "decode_tensor_cores": group not in rocm.FLASHINFER_ROCM_DECODE_GROUPS,
@@ -317,7 +323,8 @@ class AttentionManager(AttentionResource):
     def _check_window_pool(spec: AttentionSpec, device: torch.device) -> str:
         """The FlashInfer kernel to read a pool that keeps a window with. Only the kernels that
         take any page size read its per-group page sizes and strided pages: FA2, and FA3 on
-        SM90 only. ``auto`` picks one of them below SM100, and from SM100 can send short rows
+        SM90 only. The kernel of ``decode_fmha`` reads the full layers' pages too, where their size
+        is a power of two. ``auto`` picks one of them below SM100, and from SM100 can send short rows
         without a window to cuDNN, so there it becomes FA2. What doesn't depend on the device
         is refused before any build (`derive_kv_groups`)."""
         kernel = spec.config.flashinfer_backend
@@ -595,7 +602,6 @@ class AttentionManager(AttentionResource):
         # the GPU, the head size and the dtype each kernel takes are refused as the kernels resolve, below
         refused = [name for name, set_ in (
             ("splits", bool(spec.config.splits)),
-            ("decode_fmha", spec.config.decode_fmha),
             ("hide_last (a DraftBlock read)", bool(spec.config.hide_last)),
             ("verify_backend", spec.config.verify_backend is not VerifyBackend.AUTO),
             ("context_parallel on its pool", kv_config.context_parallel),

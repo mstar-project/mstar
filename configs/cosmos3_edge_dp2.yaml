@@ -8,6 +8,9 @@ knobs:
 resources:
   kv:
     max_num_pages: 1024
+  attn:
+    # on an H200, 64 chats decode 3% faster with it than on the CUDA-core kernel, which two query heads per KV head get
+    decode_tensor_cores: true
   decode_cache:
     max_bytes: 11401728000
 model_kwargs:

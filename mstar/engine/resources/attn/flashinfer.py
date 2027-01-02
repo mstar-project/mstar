@@ -87,8 +87,7 @@ class FlashInferManager(PlacedAttention):
             self.supports_split_steps = False
         self._splits = {split.combined_walk: split for split in splits}
         self._max_rows_in_combined = max_rows_in_combined or {}
-        # False where decode without tensor cores is faster (FlashInfer on
-        # ROCm, see `flashinfer_kwargs`)
+        # False where decode without tensor cores is faster (`flashinfer_kwargs`)
         self._decode_tensor_cores = decode_tensor_cores
         # FlashInfer counts preceding positions; M* counts the current token too.
         self._window_left = -1 if sliding_window is None else sliding_window - 1
@@ -119,10 +118,6 @@ class FlashInferManager(PlacedAttention):
             backend=backend,
             sm_scale=sm_scale,
         )
-        self._decode_fmha = (
-            decode_fmha and dtype == torch.bfloat16 and sliding_window is None
-            and fmha_decode_applies(device)
-        )
         self._sm_scale = sm_scale
 
         # The step's query offsets by request where its plan's rows aren't its requests, for `select_last_hidden`: a
@@ -140,6 +135,12 @@ class FlashInferManager(PlacedAttention):
         self._block_queries = block_queries
         page_dtype = kv_config.dtype or node_dtype or dtype
         kv_config.select_draft_layout(device, page_dtype)
+        # trtllm-gen's kernel takes bf16 pages of a power of two that keep keys and values apart
+        self._decode_fmha = (
+            decode_fmha and dtype == page_dtype == torch.bfloat16 and kv_config.quant is None and sliding_window is None
+            and self._group.page_size.bit_count() == 1 and kv_config.layout is KVLayout.NHD
+            and fmha_decode_applies(device)
+        )
         # whether captured verify blocks run on vLLM's draft launch (`TritonBlockWrapper`)
         self._block_launch = self._launches_blocks(verify_backend, page_dtype)
         self._block_stager: PinnedStager | None = None
@@ -263,14 +264,14 @@ class FlashInferManager(PlacedAttention):
             # a GQA group FlashInfer's CUDA-core decode can have no kernel for
             self._decode_tensor_cores = True
             logger.info(
-                "attention over context-parallel KV pool %r decodes on tensor cores although "
-                "decode_tensor_cores is off: a TP-placed rank's query heads over its one KV head can form "
-                "a group FlashInfer's CUDA-core decode has no kernel for", self._kv_cache_name,
+                "attention over context-parallel KV pool %r decodes on tensor cores: a TP-placed rank's "
+                "query heads over its one KV head can form a group FlashInfer's CUDA-core decode has no "
+                "kernel for", self._kv_cache_name,
             )
         if self._decode_fmha:
             logger.info(
-                "attention over context-parallel KV pool %r decodes on FlashInfer's paged kernel although "
-                "decode_fmha is on: the merge needs each partial's lse", self._kv_cache_name,
+                "attention over context-parallel KV pool %r decodes on FlashInfer's paged kernel, not on "
+                "trtllm-gen's: the merge needs each partial's lse", self._kv_cache_name,
             )
         capability = current_platform.cuda_capability(self._device)
         if capability is not None and capability >= (10, 0) and self._wrapper_kv_kwargs["backend"] == "auto":
@@ -348,6 +349,8 @@ class FlashInferManager(PlacedAttention):
             table = step.block_tables[pool]
             wrapper.gather_resident(step.store, step.slots, step.buffers.kv_len[pool], table.stride, table.col)
             step.reads_tables = True
+            # when another attention still plans on the host, this one needs no pages of it
+            step.lengths_only.add(pool)
             return
         step.host_planned = True
         if wrapper is not None and wrapper.supports_gather_resident and not stream.reads:
@@ -530,7 +533,7 @@ class FlashInferManager(PlacedAttention):
 
     def _fmha_wrapper(self, workspace: Workspace, num_rows: int) -> FmhaDecodeWrapper | None:
         """The fmha decode wrapper for a capture at ``num_rows``, or None to
-        stay on the paged decode kernel (not asked for, or none for this geometry)."""
+        stay on the paged decode kernel."""
         if not self._decode_fmha:
             return None
         config = self._kv_config
@@ -546,6 +549,9 @@ class FlashInferManager(PlacedAttention):
             sm_scale=self._sm_scale,
         )
         if not wrapper.has_kernel(config.head_dim, config.num_qo_heads):
+            # Without a network FlashInfer retries each download for about a minute, so the next captures don't ask
+            # again.
+            self._decode_fmha = False
             return None
         # It masks the scores past a row's end and still multiplies the values there by zero, and 0 * NaN is NaN
         # (upstream flashinfer-ai/flashinfer#6246; no fix in trtllm-gen cubins yet, revisit if cubins stop failing

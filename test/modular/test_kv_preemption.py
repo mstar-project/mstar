@@ -563,6 +563,21 @@ def test_a_request_whose_reload_doesnt_fit_gives_its_allotment_to_an_older_one_t
     assert _ready(kv, "g") and _step(kv, "g", 9 * PAGE_SIZE).ok
 
 
+def test_a_removal_that_raises_leaves_no_move_to_wait_for(monkeypatch):
+    """v is to move for r when it is removed, and releasing its pages raises. r then waited for a move that never
+    comes."""
+    kv = _pool()
+    _running(kv, "r", 5, arrival=1)
+    _running(kv, "v", 5, arrival=2)
+    assert _preempt(kv, "r", _short(kv, "r"), droppable=lambda rid: True).to_drop == ["v"]
+    monkeypatch.setattr(kv, "_release_hold", lambda rid, stream: 1 / 0)
+
+    with pytest.raises(ZeroDivisionError):
+        kv.remove_request("v")
+
+    assert not kv.admission._victims and not kv.admission._earmarks, "r waits for v, which is gone"
+
+
 def test_two_waiting_requests_each_have_room_kept_for_them():
     """What o2's drop frees is kept for o1, which no moves cover, and then b is moved for o2. A pool kept room for one
     request at a time, so a newer prompt could take what one of them waits for."""

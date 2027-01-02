@@ -555,6 +555,30 @@ def test_make_room_asks_nothing_while_no_request_waits_holding_its_allotment():
     assert not read, "make_room read the refusals with no request it could move"
 
 
+def test_make_room_moves_a_request_that_holds_its_allotment_on_the_host():
+    """v is admitted back from the host, and before it is reloaded, o, older, asks for more than is left. No request
+    waits for a shortage, so make_room returned before it looked, and o waited for v's whole reply. o fits only once
+    v's next page isn't left free for it either."""
+    kv = _pool()
+    kv._cpu_pool = host._HostPool(16)
+    _running(kv, "x", 4, arrival=0)
+    _running(kv, "r", 3, arrival=1)
+    _running(kv, "v", 3, arrival=3)
+    assert _preempt(kv, "r", _short(kv, "r"), droppable=lambda rid: False).to_host == ["v"]
+    _offload(kv, "v")
+    _remove(kv, "r")
+    w = _worker(kv)
+    moves = kv.admission.stalled_moves(lambda rid: False)
+    assert _admitted(kv, "v") and kv.is_offloaded("v")
+    _request(kv, "o", 5, arrival=2)
+    assert not _ready(kv, "o") and not kv.admission._stalled
+    assert kv.admission.stalled_moves(lambda rid: False) != moves, "a walk made before v was admitted isn't made again"
+
+    w.preemption.make_room()
+
+    assert "v" not in kv.pool.allotments and _ready(kv, "o"), "o waited behind v, which is newer and holds no page"
+
+
 def test_make_room_moves_nothing_once_the_oldest_refused_request_fits():
     """x and y wait to return from their drops, and t's removal makes room for x. The walk passed over x, which fit
     and so needed no move, and dropped p for y, which then took the room x fit in."""
