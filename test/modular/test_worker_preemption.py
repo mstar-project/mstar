@@ -704,6 +704,34 @@ def test_make_room_walks_again_once_a_running_request_lets_go_of_a_page_a_waitin
     assert kv.residency("s") is Residency.DROPPED, "o waited though moving s would now let it in"
 
 
+def test_make_room_walks_again_once_a_refused_request_has_more_room_than_the_last_walk_found():
+    """o was refused with 4 pages free. z and p took 3 of those, and dropping p then freed too little for o. Once z is
+    done, dropping p lets o in, but with 4 pages free again, no more than when o was refused. Nothing the walk compared
+    had changed, so o and p waited for good."""
+    kv = _pool(growth_room=False)
+    _running(kv, "x", 2, arrival=0)
+    _running(kv, "z", 1, arrival=2)
+    _running(kv, "p", 3, arrival=3, decodes=8 * PAGE_SIZE)
+    _request(kv, "o", 7, arrival=1)
+    assert not _ready(kv, "o")
+    assert _step(kv, "z", 2 * PAGE_SIZE).ok and _step(kv, "p", PAGE_SIZE).ok
+    short = _step(kv, "p", 5 * PAGE_SIZE).reason.pages_short
+    assert _preempt(kv, "p", short, droppable=lambda rid: False).waits
+    _runner(kv).readmit("p", NODE)
+    w = _worker(kv)
+    w._rebuilds._kept[NODE]["p"] = _kept(4 * PAGE_SIZE)
+    assert not _admitted(kv, "o")
+    refusals = _runner(kv).refusals()
+    w.preemption.make_room()
+    assert kv.residency("p") is Residency.RESIDENT
+
+    _remove(kv, "z")
+    assert not _admitted(kv, "o") and _runner(kv).refusals() == refusals
+    w.preemption.make_room()
+
+    assert kv.residency("p") is Residency.DROPPED and _admitted(kv, "o")
+
+
 class _Pool(Resource):
     """A pool that asks for every request and fits it."""
 
